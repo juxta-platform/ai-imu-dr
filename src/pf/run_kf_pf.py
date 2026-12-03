@@ -1,4 +1,4 @@
-"""Run the Kalman filter on one CSV, then the particle filter that the report used.
+"""Run the Kalman filter on one CSV, then the particle filter.
 
 Defaults match the earlier-pick Kalman settings and the 10 Hz particle filter
 (fixed covariance 0.1 1.0, 2 s ZUPT window, ZARU 0.03, continuous-time noise).
@@ -15,7 +15,7 @@ Defaults match the earlier-pick Kalman settings and the 10 Hz particle filter
     # Original Kalman (1 s window, no ZARU), then the same particle filter
     python pf/run_kf_pf.py recording.csv --map map.npy --zupt-window 1 --no-zaru --seed 0
 
-Prints the same ATE as the report (metres, 10 Hz samples, no alignment).
+Prints absolute trajectory error (metres, 10 Hz samples, no alignment).
 """
 import os
 import sys
@@ -41,7 +41,7 @@ import pf_vec
 
 def parse_cli():
     parser = argparse.ArgumentParser(
-        description='Kalman filter on one CSV, then the report particle filter.')
+        description='Kalman filter on one CSV, then the particle filter.')
     parser.add_argument('csv', help='iPhone DeviceMotion CSV.')
     parser.add_argument('--map', required=True, help='Occupancy .npy. A sibling *_metadata.json supplies the UTM grid.')
     parser.add_argument('--out', default=None, help='Output directory. Default: results/kf_pf.')

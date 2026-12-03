@@ -98,7 +98,7 @@ def parse_cli():
         help='Metres. Distance-to-road sigma for --centreline with --no-slide.')
     parser.add_argument(
         '--noise-per-s', action='store_true',
-        help='Treat walk / position noise sigmas as per sqrt(second) and scale by sqrt(dt).')
+        help='Multiply the walk and position noise by 0.1.')
     parser.add_argument('--seed', type=lambda text: int(text, 0), default=0x5EED1234)
     parser.add_argument(
         '--estimate-mount', dest='estimate_mount', action='store_true',

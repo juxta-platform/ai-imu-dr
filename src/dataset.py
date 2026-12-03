@@ -86,6 +86,8 @@ class BaseDataset(Dataset):
             self.normalize_factors = pickle_dict['normalize_factors']
             self.num_data = pickle_dict['num_data']
             return
+        if not self.datasets_train:
+            return
 
         # first compute mean
         self.num_data = 0
