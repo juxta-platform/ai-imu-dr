@@ -428,7 +428,7 @@ def maybe_resample_vec(S, weights, ess, rng, pf_map, params):
 # ---------------------------------------------------------------------------
 
 def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=False, snapper=None,
-           snap_sigma=8.0):
+           snap_sigma=8.0, observe=None):
     """Run the PF over a KF velocity sequence (map frame, 100 Hz).
 
     Returns dict with step times ``t_step`` (S,), map-frame estimate ``p_map`` (S, 2) and
@@ -470,6 +470,8 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     est, weights = estimate_cloud_vec(S, pf_map, center, params)
     S_est = S
     record(0, est, weights, None, 0)
+    if observe is not None:
+        observe(0, S)
     last_xy = est['xy']
     for i in range(1, m):
         blocked = step_particles(S, float(dts[i - 1]), float(vxs[i - 1]), float(vys[i - 1]),
@@ -483,6 +485,8 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
         S_est = S
         S, uniq = maybe_resample_vec(S, weights, est['ess'], rng, pf_map, params)
         record(i, est, weights, blocked, uniq)
+        if observe is not None:
+            observe(i, S)
         last_xy = est['xy']
     out['t_step'] = t[b]
     out['step_idx'] = b

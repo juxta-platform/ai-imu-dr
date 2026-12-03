@@ -24,16 +24,17 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 import argparse
 import json
+import math
 
 import numpy as np
 
 from centreline_pf import RoadDistanceMap, RoadGraph, run_centreline
-from eval_pf import metrics as ate_rte_end_jumps
+from eval_pf import metrics, path_velocity
 from iphone_dataset import PhoneDataset
 from main_iphone import PhoneArgs
 from main_kitti import KITTIParameters
-from main_pf import load_phone_dataset
-from particle_filter import load_map_metadata, load_occupancy_map
+from main_pf import load_phone_dataset, map_frame_pose, save_particle_html
+from particle_filter import _particle_snapshot, load_map_metadata, load_occupancy_map
 from utils import prepare_data
 from utils_numpy_filter import NUMPYIEKF
 import pf_vec
@@ -54,6 +55,15 @@ def parse_cli():
     kf.add_argument('--zaru-std', type=float, default=0.03, help='rad/s during stops. 0.03 matches the earlier-pick rows.')
     kf.add_argument('--no-zaru', action='store_true', help='Turn ZARU off (original Kalman filter).')
     kf.add_argument('--no-zupt', action='store_true')
+    reverse = kf.add_mutually_exclusive_group()
+    reverse.add_argument('--no-reverse', action='store_true', help='Inside the update, forward speed cannot change sign without a stop.')
+    reverse.add_argument('--no-reverse-outside', action='store_true', help='Clamp a reversed forward speed after the update. The covariance is unchanged.')
+    reverse.add_argument('--output-reverse', action='store_true', help='Apply the no-reverse rule to the saved velocity only, after the filter.')
+    kf.add_argument('--zupt-gate', type=float, default=None, dest='zupt_gate_chi2', help='Skip a zero-velocity update whose innovation exceeds this chi-square per degree of freedom. Off by default.')
+    attitude = kf.add_mutually_exclusive_group()
+    attitude.add_argument('--game-rv', action='store_true', dest='use_game_rv', help='Replace the integrated attitude with the phone attitude.')
+    attitude.add_argument('--game-rv-input', action='store_true', help='Take attitude from the phone and drop attitude and gyro bias from the error state.')
+    attitude.add_argument('--game-rv-meas', action='store_true', help='Use phone roll and pitch as a measurement. Yaw stays with the filter.')
 
     pf = parser.add_argument_group('Particle filter')
     mode = pf.add_mutually_exclusive_group()
@@ -100,12 +110,19 @@ def run_kalman(cli, t, u, v_gt, p_gt, ang_gt):
     iekf.filter_parameters = KITTIParameters()
     iekf.set_param_attr()
     iekf.zupt = not cli.no_zupt
-    iekf.no_reverse = False
+    iekf.no_reverse = cli.no_reverse or cli.no_reverse_outside
+    iekf.no_reverse_outside = cli.no_reverse_outside
     iekf.zupt_window_s = cli.zupt_window_s
     iekf.zaru_std = None if cli.no_zaru else cli.zaru_std
+    iekf.zupt_gate_chi2 = cli.zupt_gate_chi2
+    iekf.use_game_rv = cli.use_game_rv
+    iekf.game_rv_input = cli.game_rv_input
+    iekf.game_rv_meas = cli.game_rv_meas
     cov = np.tile(cli.fixed_cov, (u.shape[0], 1)).astype(float)
     Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i = iekf.run(
         t, u, cov, v_gt, p_gt, None, ang_gt[0], ang_gt=ang_gt)
+    if cli.output_reverse:
+        v, p = iekf.output_only_reverse(t, Rot, v, p, Rot_c_i)
     return v, p
 
 
@@ -119,8 +136,42 @@ def rotate_start(v, p, p_gt, v_gt):
     return v, rot_deg
 
 
+class _ArrayParticle(object):
+    """One row of a PfState, so the pushed snapshot can read it like a particle."""
+
+    def __init__(self, state, i):
+        self.x = state.x[i]
+        self.y = state.y[i]
+        self.heading_bias = state.heading_bias[i]
+        self.vel_scale = state.vel_scale[i]
+        self.blocked_ema = state.blocked_ema[i]
+        self.log_w = state.log_w[i]
+
+
+def _snapshot(state):
+    if isinstance(state, pf_vec.PfState):
+        state = [_ArrayParticle(state, i) for i in range(state.n)]
+    return _particle_snapshot(state, 400)
+
+
+def _frame_observer(t_step):
+    """Keep one particle cloud per second, plus the first and last step."""
+    frames = []
+    last = [None]
+
+    def observe(i, state):
+        t_i = float(t_step[i])
+        if i not in (0, len(t_step) - 1) and last[0] is not None and t_i - last[0] < 1.0 - 1e-6:
+            return
+        frames.append([i, _snapshot(state)])
+        last[0] = t_i
+
+    return frames, observe
+
+
 def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta):
     prep = pf_vec.prepare_input(v, p_gt, lla0, meta)
+    frames, observe = _frame_observer(np.asarray(t, dtype=np.float64)[pf_vec.step_schedule(t, cli.rate_hz)])
     if cli.centreline:
         mode = 'centreline'
     elif cli.snap:
@@ -142,7 +193,7 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta):
             mag, mag_yaw = None, None
         out = run_centreline(
             t, prep['v_map'], prep['init_xy'], RoadGraph(cli.centreline), params,
-            turn={} if cli.turn_jump else None, mag=mag, mag_yaw=mag_yaw, **step)
+            turn={} if cli.turn_jump else None, mag=mag, mag_yaw=mag_yaw, observe=observe, **step)
     else:
         if cli.scale or cli.turn_jump or cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
             raise SystemExit('--scale, --turn-jump, and --mag-*-weight need --centreline')
@@ -157,8 +208,8 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta):
             pf_map = occ
         out = pf_vec.run_pf(
             t, prep['v_map'], prep['init_xy'], pf_map, params,
-            snapper=snapper, snap_sigma=cli.snap_sigma, **step)
-    return mode, prep, out
+            snapper=snapper, snap_sigma=cli.snap_sigma, observe=observe, **step)
+    return mode, prep, out, frames
 
 
 def main():
@@ -170,15 +221,43 @@ def main():
     print('Kalman filter: cov {} {}, ZUPT window {} s, ZARU {}'.format(
         cli.fixed_cov[0], cli.fixed_cov[1], cli.zupt_window_s,
         'off' if cli.no_zaru or cli.no_zupt else cli.zaru_std))
+    switches = []
+    if cli.no_reverse:
+        switches.append('no-reverse')
+    elif cli.no_reverse_outside:
+        switches.append('no-reverse outside')
+    elif cli.output_reverse:
+        switches.append('output reverse')
+    if cli.zupt_gate_chi2 is not None:
+        switches.append('ZUPT gate {}'.format(cli.zupt_gate_chi2))
+    if cli.use_game_rv:
+        switches.append('phone attitude')
+    elif cli.game_rv_input:
+        switches.append('phone attitude as input')
+    elif cli.game_rv_meas:
+        switches.append('phone roll and pitch measurement')
+    if switches:
+        print('Kalman switches: {}'.format(', '.join(switches)))
     v, p = run_kalman(cli, t, u, v_gt, p_gt, ang_gt)
     rot_deg = None
     if cli.start_align:
         v, rot_deg = rotate_start(v, p, p_gt, v_gt)
-    mode, prep, out = run_particles(cli, t, v, p_gt, lla0, ang_gt, meta)
+    mode, prep, out, frames = run_particles(cli, t, v, p_gt, lla0, ang_gt, meta)
     p_enu = pf_vec.to_full_rate(t, out['t_step'], pf_vec.map_to_enu(out['p_map'], prep['init_xy'], prep['yaw']))
-    ate, rte, end, jumps = ate_rte_end_jumps(p_enu[::10], p_gt[::10], t[::10])
-    print('{}  seed {}  ATE {:.1f} m  final {:.1f} m  RTE60 {:.1f} m  jumps {}'.format(
-        mode, cli.seed, ate, end, rte, jumps))
+    p_kf = np.asarray(p, dtype=np.float64)
+    if rot_deg is not None:
+        c, s = np.cos(np.radians(rot_deg)), np.sin(np.radians(rot_deg))
+        p_kf = p_kf.copy()
+        p_kf[:, :2] = p_kf[:, :2].dot(np.array([[c, -s], [s, c]]).T)
+    pf_score = metrics(p_enu[::10], p_gt[::10], t[::10], v=path_velocity(t, p_enu)[::10], v_gt=v_gt[::10])
+    kf_score = metrics(p_kf[::10], p_gt[::10], t[::10], v=v[::10], v_gt=v_gt[::10])
+    ate, rte, end, jumps = pf_score
+    print('{}  seed {}  ATE {:.1f} m  final {:.1f} m  RTE60 {:.1f} m  jumps {}  '
+          'heading {:.1f} deg  speed scale {:.3f}'.format(
+              mode, cli.seed, ate, end, rte, jumps, pf_score.heading_deg, pf_score.speed_scale))
+    print('Kalman filter  ATE {:.1f} m  final {:.1f} m  RTE60 {:.1f} m  jumps {}  '
+          'heading {:.1f} deg  speed scale {:.3f}'.format(
+              kf_score[0], kf_score[2], kf_score[1], kf_score[3], kf_score.heading_deg, kf_score.speed_scale))
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     out_dir = os.path.abspath(cli.out) if cli.out else os.path.join(repo, 'results', 'kf_pf')
     os.makedirs(out_dir, exist_ok=True)
@@ -193,6 +272,9 @@ def main():
         tag += '_aligned'
     np.savez(os.path.join(out_dir, tag + '.npz'), t=t, p_enu=p_enu, p_gt=p_gt, v_kf=v)
     result = dict(traj=name, mode=mode, seed=cli.seed, ate_m=ate, rte60_m=rte, final_m=end, jumps=jumps,
+                  heading_deg=pf_score.heading_deg, speed_scale=pf_score.speed_scale,
+                  kf_ate_m=kf_score[0], kf_rte60_m=kf_score[1], kf_final_m=kf_score[2], kf_jumps=kf_score[3],
+                  kf_heading_deg=kf_score.heading_deg, kf_speed_scale=kf_score.speed_scale,
                   rate_hz=cli.rate_hz, zupt_window_s=cli.zupt_window_s,
                   zaru_std=None if cli.no_zaru else cli.zaru_std, runtime_s=out['runtime_s'])
     if rot_deg is not None:
@@ -200,6 +282,14 @@ def main():
     with open(os.path.join(out_dir, tag + '.json'), 'w') as handle:
         json.dump(result, handle, indent=1)
     print('Wrote {}'.format(os.path.join(out_dir, tag + '.json')))
+    b = out['step_idx']
+    p_kf = map_frame_pose(np.zeros_like(p_kf), np.zeros_like(p_kf), p_kf,
+                          prep['yaw'], prep['init_xy'], 0.0)[2][b]
+    html = os.path.join(out_dir, tag + '_particles.html')
+    save_particle_html(
+        html, load_occupancy_map(cli.map), out['t_step'], p_kf, prep['p_gt_map'][b], out['p_map'], frames,
+        '{}  {}  {} particles'.format(name, mode, cli.num_particles))
+    print('Wrote {}'.format(html))
 
 
 if __name__ == '__main__':

@@ -61,6 +61,50 @@ This first launches the filters for the all sequences. Then, results are plotted
 ### Training
 You can train for testing another sequence (we do not find difference in the results) or for our own sequence by modifying the dataset class.
 
+## iPhone recordings
+
+Recordings and maps are not in this repo. `data/` and `results/` are gitignored. A recording is an iPhone DeviceMotion CSV. A map is an occupancy `.npy` with a sibling `*_metadata.json` that gives the UTM grid, including `utm_epsg`. Road, snap, and centreline modes also need a roads JSON.
+
+### Kalman filter
+
+From `src`:
+
+```
+python3 main_iphone.py path/to/recording.csv
+```
+
+This converts the CSV to `data/iphone_zupt_raw/<name>.p` and runs the Kalman filter. Without `--fixed-cov` it uses the learned noise net, so `temp/iekfnets.p` from the Dropbox archive above has to be present. Results go to `results/iphone_zupt_raw/`.
+
+```
+python3 main_iphone.py path/to/recording.csv --fixed-cov 0.1 1.0
+```
+
+`--fixed-cov` uses those two measurement covariances and does not load the learned net. Results go to `results/fixed_cov/fixed_<lat>_<up>/`. That folder name is only the two covariances. Two runs that share the covariance and differ in `--zupt-window` or `--zaru-std` write to the same folder. The default window is 1 s. ZARU stays off unless `--zaru-std` is set.
+
+`--estimate-mount` estimates the phone-to-car rotation. `--mount-rpy ROLL PITCH YAW` sets it in degrees.
+
+### Kalman filter, then the particle filter
+
+From `src`:
+
+```
+python3 pf/run_kf_pf.py path/to/recording.csv --map path/to/map.npy --seed 0
+```
+
+This runs the Kalman filter on the whole CSV, then the particle filter on that velocity. Defaults are fixed covariance 0.1 and 1.0, a 2 s ZUPT window, ZARU 0.03 rad/s, 1000 particles, and a 10 Hz particle step. It does not load `iekfnets.p`. One command is one seed.
+
+```
+python3 pf/run_kf_pf.py path/to/recording.csv --map map.npy --no-slide --seed 0
+python3 pf/run_kf_pf.py path/to/recording.csv --map map.npy --road roads.json --seed 0
+python3 pf/run_kf_pf.py path/to/recording.csv --map map.npy --snap roads.json --seed 0
+python3 pf/run_kf_pf.py path/to/recording.csv --map map.npy --centreline roads.json --seed 0
+```
+
+The default mode lets particles slide along occupied cells. `--scale`, `--turn-jump`, and `--mag-road-weight` / `--mag-bias-weight` apply to `--centreline`. The magnetometer weights stay off unless they are set. `--start-align` rotates the Kalman velocity by the GPS start-alignment angle before the particle filter.
+
+The command prints ATE, the final error, the 60 s RTE, the jump count, the heading error, and the speed scale, for the particle filter and for the Kalman filter. Position error uses every 10th sample, with no alignment. Files land in `results/kf_pf/<name>_<mode>_s<seed>.json`, plus a `.npz` of the trajectories and a `_particles.html` replay. The name includes the mode and the seed. It does not include the ZUPT window or ZARU, so two Kalman settings with the same mode and seed overwrite those files. `--out` chooses another directory.
+
+`main_pf.py` steps the Kalman filter and the particle filter once per IMU sample, and it needs `iekfnets.p`. The 10 Hz particle filter is `pf/run_kf_pf.py`.
 
 ## Paper
 The paper M. Brossard, A. Barrau and S. Bonnabel, "AI-IMU Dead-Reckoning," in _IEEE Transactions on Intelligent Vehicles_, 2020, relative to this repo is available at this [url](https://cloud.mines-paristech.fr/index.php/s/8YDqD0Y1e6BWzCG).

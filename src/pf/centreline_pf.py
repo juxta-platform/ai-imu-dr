@@ -551,7 +551,7 @@ def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, 
 
 
 def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_noise=False, turn=None,
-                   mag=None, mag_yaw=None):
+                   mag=None, mag_yaw=None, observe=None):
     """Run the centreline PF end-to-end.
     ``turn`` / ``mag``: None, or TurnJump / MagAid keyword overrides (a dict, {} for its defaults).
     ``mag_yaw``: magnetometer heading per sample, rad (needed with ``mag``)."""
@@ -587,6 +587,8 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
 
     est = estimate_road(particles, (particles[0].x, particles[0].y), params)
     record(0, est, particles, False)
+    if observe is not None:
+        observe(0, particles)
     last_xy = est['xy']
     for i in range(1, m):
         dt = float(dts[i - 1])
@@ -600,6 +602,8 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
                                       step_prm, rng, last_xy, turn_jump, mag_aid,
                                       math.nan if mag_aid is None else float(mag_yaw[b[i]]))
         record(i, est, cloud, particles is not cloud)
+        if observe is not None:
+            observe(i, particles)
         last_xy = est['xy']
     out['t_step'] = t[b]
     out['step_idx'] = b
