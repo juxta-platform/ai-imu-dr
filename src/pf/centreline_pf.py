@@ -5,12 +5,16 @@ a distance along that edge, and a direction. Heading is the edge tangent.
 At a node the particle is sent down one of the leaving edges, with the
 probability set by how well that edge matches the inertial heading.
 """
+import copy
 import json
 import math
+import time
+from collections import deque
 
 import numpy as np
 
 from scipy.ndimage import distance_transform_edt
+from scipy.spatial import cKDTree
 
 from particle_filter import OccupancyMap, PfParams, normalized_weights
 
@@ -141,9 +145,9 @@ class RoadDistanceMap(OccupancyMap):
 
 class RoadParticle(object):
     __slots__ = ('x', 'y', 'heading_bias', 'heading_rate', 'vel_scale',
-                 'blocked_ema', 'log_w', 'edge', 's', 'direction')
+                 'blocked_ema', 'log_w', 'edge', 's', 'direction', 'mag_offset')
 
-    def __init__(self, edge, s, direction, heading_bias, heading_rate, vel_scale):
+    def __init__(self, edge, s, direction, heading_bias, heading_rate, vel_scale=1.0):
         self.edge = int(edge)
         self.s = float(s)
         self.direction = 1 if direction >= 0 else -1
@@ -154,12 +158,14 @@ class RoadParticle(object):
         self.log_w = 0.0
         self.x = 0.0
         self.y = 0.0
+        self.mag_offset = math.nan
 
     def copy(self):
         other = RoadParticle(
             self.edge, self.s, self.direction, self.heading_bias, self.heading_rate, self.vel_scale)
         other.blocked_ema = self.blocked_ema
         other.log_w = self.log_w
+        other.mag_offset = self.mag_offset
         other.x = self.x
         other.y = self.y
         return other
@@ -190,14 +196,13 @@ def init_road_particles(graph, init_xy, params, radius=40.0):
         e, s, _d = hits[int(rng.choice(len(hits), p=pick_w))]
         s = min(max(s + _normal(rng, params.init_pos_sigma_m), 0.0), float(graph.length[e]))
         direction = 1 if rng.random() < 0.5 else -1
-        vel_scale = min(max(
-            params.init_scale_mean + _normal(rng, params.init_scale_sigma),
-            params.scale_bounds[0]), params.scale_bounds[1])
         part = RoadParticle(
             e, s, direction,
             _normal(rng, params.init_yaw_sigma_rad),
-            _normal(rng, params.init_heading_rate_sigma_radps),
-            vel_scale)
+            _normal(rng, params.init_heading_rate_sigma_radps))
+        if params.use_scale:
+            part.vel_scale = min(max(params.init_scale_mean + _normal(rng, params.init_scale_sigma),
+                                     params.scale_bounds[0]), params.scale_bounds[1])
         part.place(graph)
         particles.append(part)
     return particles, rng
@@ -225,21 +230,17 @@ def _choose_exit(graph, node, arrival_edge, heading, rng, sigma=0.5):
     return options[int(rng.choice(len(options), p=prob))]
 
 
-def step_road_particle(part, dt, vx, vy, graph, params, rng, mean_scale, mean_rate):
+def step_road_particle(part, dt, vx, vy, graph, params, rng, mag=None, mag_yaw=math.nan):
     prm = params
-    revert = prm.state_reversion_per_s * dt
-    k = math.sqrt(dt) if prm.noise_per_s else 1.0
+    k = 0.1 if prm.noise_per_s else 1.0
     part.heading_rate = min(max(
         part.heading_rate
-        + revert * (mean_rate - part.heading_rate)
         + _normal(rng, k * prm.heading_rate_walk_sigma_radps),
         -prm.heading_rate_bound_radps), prm.heading_rate_bound_radps)
     part.heading_bias += part.heading_rate * dt + _normal(rng, k * prm.heading_walk_sigma_rad)
-    part.vel_scale = min(max(
-        part.vel_scale
-        + revert * (mean_scale - part.vel_scale)
-        + _normal(rng, k * prm.scale_walk_sigma),
-        prm.scale_bounds[0]), prm.scale_bounds[1])
+    if prm.use_scale:
+        part.vel_scale = min(max(part.vel_scale + _normal(rng, k * prm.scale_walk_sigma),
+                                 prm.scale_bounds[0]), prm.scale_bounds[1])
 
     sin_b = math.sin(part.heading_bias)
     cos_b = math.cos(part.heading_bias)
@@ -262,6 +263,8 @@ def step_road_particle(part, dt, vx, vy, graph, params, rng, mean_scale, mean_ra
         part.log_w -= 1.0
     err = _wrap(heading - math.atan2(ty, tx))
     part.log_w -= 0.4 * err * err * dt
+    if mag is not None:
+        mag.weigh(part, heading, math.atan2(ty, tx), speed, mag_yaw, dt, rng)
     part.blocked_ema += prm.blocked_ema_alpha * (abs(err) / math.pi - part.blocked_ema)
     # Travel the inertial distance along the road. The heading error is a weight, not a brake,
     # so a particle still reaches the next junction when the road it is on points the wrong way.
@@ -293,6 +296,174 @@ def step_road_particle(part, dt, vx, vy, graph, params, rng, mean_scale, mean_ra
         part.edge, part.direction = nxt
         part.s = 0.0 if part.direction > 0 else float(graph.length[part.edge])
     part.place(graph)
+
+
+class MagAid(object):
+    """Weight particles by agreement with the magnetometer heading; the IEKF heading still drives them.
+
+    The magnetometer heading is the phone yaw, off from the car heading by the unknown mount angle.
+    Each particle keeps its own offset, set at its first step faster than ``min_speed`` to its heading
+    (IEKF heading + heading_bias) minus the magnetometer heading, then random-walked by
+    ``offset_walk_deg`` per sqrt(s). With ref = magnetometer heading + offset, the log weight drops by
+    ``dt * (road_weight * e_road^2 + bias_weight * e_bias^2)``, where e_road is the edge direction
+    minus ref and e_bias is the particle heading minus ref, each capped at ``cap_deg`` so a magnetic
+    disturbance costs every particle the same.
+    """
+
+    def __init__(self, road_weight=0.1, bias_weight=0.1, cap_deg=30.0, min_speed=3.0,
+                 offset_walk_deg=0.0):
+        self.road_weight = float(road_weight)
+        self.bias_weight = float(bias_weight)
+        self.cap = math.radians(cap_deg)
+        self.min_speed = float(min_speed)
+        self.offset_walk = math.radians(offset_walk_deg)
+
+    def weigh(self, part, heading, road, speed, mag_yaw, dt, rng):
+        """``heading``: particle heading (IEKF + heading_bias); ``road``: its edge direction, rad."""
+        if speed < self.min_speed or not math.isfinite(mag_yaw):
+            return
+        if math.isnan(part.mag_offset):
+            part.mag_offset = _wrap(heading - mag_yaw)
+        elif self.offset_walk > 0.0:
+            part.mag_offset += _normal(rng, self.offset_walk * math.sqrt(dt))
+        ref = mag_yaw + part.mag_offset
+        e_road = min(abs(_wrap(road - ref)), self.cap)
+        e_bias = min(abs(_wrap(heading - ref)), self.cap)
+        part.log_w -= dt * (self.road_weight * e_road * e_road + self.bias_weight * e_bias * e_bias)
+
+
+class TurnJump(object):
+    """Move particles that miss a turn to a nearby junction where that turn exists.
+
+    A turn is the IEKF heading changing by more than ``turn_deg`` within ``window_s`` while faster
+    than ``min_speed``. A particle whose edge then points more than ``mismatch_deg`` away from its
+    heading goes to the start of a leaving edge at a node within reach. With ``relative`` false (the
+    version in the particle-filter comparison) the node needs an arriving edge within ``match_deg`` of
+    the heading before the turn and a different leaving edge within ``match_deg`` of the heading after
+    it. With ``relative`` true the match uses the turn angle, so a constant heading offset cancels.
+    Reach is
+    ``radius_min_m + radius_frac * d``, capped at
+    ``radius_max_m``, where d is the IEKF distance since the last turn. The node is drawn with
+    probability exp(-0.5 * (jump / reach)^2) and the particle loses that log weight.
+    """
+
+    def __init__(self, graph, turn_deg=60.0, window_s=8.0, min_speed=2.0, refractory_s=10.0,
+                 mismatch_deg=45.0, match_deg=30.0, radius_min_m=30.0, radius_frac=0.2,
+                 radius_max_m=300.0, relative=False):
+        self.graph = graph
+        self.turn = math.radians(turn_deg)
+        self.window_s = float(window_s)
+        self.min_speed = float(min_speed)
+        self.refractory_s = float(refractory_s)
+        self.mismatch = math.radians(mismatch_deg)
+        self.match = math.radians(match_deg)
+        self.radius_min = float(radius_min_m)
+        self.radius_frac = float(radius_frac)
+        self.radius_max = float(radius_max_m)
+        self.relative = bool(relative)
+        nodes = {}
+        for e, pts in enumerate(graph.pts):
+            nodes[int(graph.n0[e])] = pts[0]
+            nodes[int(graph.n1[e])] = pts[-1]
+        self.node_ids = np.fromiter(nodes.keys(), dtype=np.int64, count=len(nodes))
+        self.node_xy = np.array([nodes[n] for n in self.node_ids], dtype=np.float64)
+        self.tree = cKDTree(self.node_xy)
+        self._exits = {}
+        self.history = deque()
+        self.time = 0.0
+        self.dist = 0.0
+        self.last_turn = -math.inf
+        self.events = []
+
+    def step(self, particles, vx, vy, dt, rng):
+        """Call after the particles have moved. Returns how many particles were moved."""
+        self.time += dt
+        speed = math.hypot(vx, vy)
+        self.dist += speed * dt
+        if speed < self.min_speed:
+            return 0
+        heading = math.atan2(vy, vx)
+        self.history.append((self.time, heading))
+        while self.history[0][0] < self.time - self.window_s:
+            self.history.popleft()
+        t_ref, h_ref = self.history[0]
+        if self.time - t_ref < 0.5 * self.window_s or self.time - self.last_turn < self.refractory_s:
+            return 0
+        if abs(_wrap(heading - h_ref)) < self.turn:
+            return 0
+        reach = min(self.radius_min + self.radius_frac * self.dist, self.radius_max)
+        self.last_turn = self.time
+        self.dist = 0.0
+        self.history.clear()
+        moved = self._relocate(particles, h_ref, heading, reach, rng)
+        self.events.append((self.time, moved, reach))
+        return moved
+
+    def _relocate(self, particles, old_kf, new_kf, reach, rng):
+        missed = []
+        for part in particles:
+            tx, ty = part.place(self.graph)
+            if abs(_wrap(new_kf + part.heading_bias - math.atan2(ty, tx))) > self.mismatch:
+                missed.append(part)
+        if not missed:
+            return 0
+        near = self.tree.query_ball_point(np.array([[p.x, p.y] for p in missed]), reach)
+        moved = 0
+        for part, idx in zip(missed, near):
+            old = old_kf + part.heading_bias
+            new = new_kf + part.heading_bias
+            turn = _wrap(new - old)
+            options = []
+            dist = []
+            for k in idx:
+                d = math.hypot(self.node_xy[k, 0] - part.x, self.node_xy[k, 1] - part.y)
+                node = int(self.node_ids[k])
+                exits = self._feasible_relative(node, turn) if self.relative else self._feasible(node, old, new)
+                for exit_edge in exits:
+                    options.append(exit_edge)
+                    dist.append(d)
+            if not options:
+                continue
+            logp = -0.5 * (np.asarray(dist) / reach) ** 2
+            prob = np.exp(logp - logp.max())
+            prob /= prob.sum()
+            j = int(rng.choice(len(options), p=prob))
+            part.edge, part.direction = options[j]
+            part.s = 0.0 if part.direction > 0 else float(self.graph.length[part.edge])
+            part.log_w += float(logp[j])
+            part.place(self.graph)
+            moved += 1
+        return moved
+
+    def _feasible(self, node, old, new):
+        """Leaving (edge, direction) at ``node`` matching heading ``new``, reached along heading ``old``."""
+        exits = self._node_exits(node)
+        out = []
+        for edge, direction, ang in exits:
+            if abs(_wrap(ang - new)) < self.match and any(
+                    abs(_wrap(a + math.pi - old)) < self.match for e, _d, a in exits if e != edge):
+                out.append((edge, direction))
+        return out
+
+    def _feasible_relative(self, node, turn):
+        """Leaving (edge, direction) at ``node`` whose turn from another edge there matches ``turn``."""
+        exits = self._node_exits(node)
+        out = []
+        for edge, direction, ang in exits:
+            if any(abs(_wrap(ang - (a + math.pi) - turn)) < self.match for e, _d, a in exits if e != edge):
+                out.append((edge, direction))
+        return out
+
+    def _node_exits(self, node):
+        if node not in self._exits:
+            out = []
+            for edge, direction in self.graph.adj.get(node, []):
+                _x, _y, tx, ty = self.graph.pose(edge, 0.0 if direction > 0 else float(self.graph.length[edge]))
+                if direction < 0:
+                    tx, ty = -tx, -ty
+                out.append((edge, direction, math.atan2(ty, tx)))
+            self._exits[node] = out
+        return self._exits[node]
 
 
 def estimate_road(particles, last_xy, params):
@@ -369,11 +540,70 @@ def maybe_resample_road(particles, rng, graph, params):
     return children
 
 
-def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy):
-    mean_scale = sum(p.vel_scale for p in particles) / len(particles)
-    mean_rate = sum(p.heading_rate for p in particles) / len(particles)
+def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, mag=None, mag_yaw=math.nan):
     for part in particles:
-        step_road_particle(part, dt, vx, vy, graph, params, rng, mean_scale, mean_rate)
+        step_road_particle(part, dt, vx, vy, graph, params, rng, mag, mag_yaw)
+    if turn is not None:
+        turn.step(particles, vx, vy, dt, rng)
     est = estimate_road(particles, last_xy, params)
     particles = maybe_resample_road(particles, rng, graph, params)
     return particles, est
+
+
+def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_noise=False, turn=None,
+                   mag=None, mag_yaw=None):
+    """Run the centreline PF end-to-end.
+    ``turn`` / ``mag``: None, or TurnJump / MagAid keyword overrides (a dict, {} for its defaults).
+    ``mag_yaw``: magnetometer heading per sample, rad (needed with ``mag``)."""
+    import pf_vec
+    started = time.time()
+    t = np.asarray(t, dtype=np.float64)
+    b = pf_vec.step_schedule(t, rate_hz)
+    dts, vxs, vys = pf_vec.step_inputs(t, v_map, b, rate_hz)
+    particles, rng = init_road_particles(graph, init_xy, params)
+    step_prm = copy.copy(params)
+    turn_jump = None if turn is None else TurnJump(graph, **turn)
+    mag_aid = None if mag is None else MagAid(**mag)
+
+    m = len(b)
+    out = {'p_map': np.zeros((m, 2)), 'ess': np.zeros(m), 'conf': np.zeros(m),
+           'blocked_frac': np.zeros(m), 'resampled': np.zeros(m, dtype=np.int8),
+           'unique_parents': np.zeros(m, dtype=np.int32), 'hb_mean': np.zeros(m),
+           'hb_std': np.zeros(m), 'hb_wstd': np.zeros(m)}
+
+    def record(i, est, cloud, resampled):
+        hb = np.array([p.heading_bias for p in cloud])
+        w = np.exp(np.array([p.log_w for p in cloud]) - max(p.log_w for p in cloud))
+        w /= w.sum()
+        wm = float(w.dot(hb))
+        out['p_map'][i] = est['p']
+        out['ess'][i] = est['ess']
+        out['conf'][i] = est['conf']
+        out['blocked_frac'][i] = float(np.mean([p.blocked_ema for p in cloud]))
+        out['resampled'][i] = 1 if resampled else 0
+        out['hb_mean'][i] = float(hb.mean())
+        out['hb_std'][i] = float(hb.std())
+        out['hb_wstd'][i] = math.sqrt(float(w.dot((hb - wm) ** 2)))
+
+    est = estimate_road(particles, (particles[0].x, particles[0].y), params)
+    record(0, est, particles, False)
+    last_xy = est['xy']
+    for i in range(1, m):
+        dt = float(dts[i - 1])
+        if continuous_noise:
+            r = math.sqrt(dt / pf_vec.DT_REF)
+            step_prm.heading_walk_sigma_rad = params.heading_walk_sigma_rad * r
+            step_prm.heading_rate_walk_sigma_radps = params.heading_rate_walk_sigma_radps * r
+            step_prm.scale_walk_sigma = params.scale_walk_sigma * r
+        cloud = particles
+        particles, est = pf_step_road(particles, float(vxs[i - 1]), float(vys[i - 1]), dt, graph,
+                                      step_prm, rng, last_xy, turn_jump, mag_aid,
+                                      math.nan if mag_aid is None else float(mag_yaw[b[i]]))
+        record(i, est, cloud, particles is not cloud)
+        last_xy = est['xy']
+    out['t_step'] = t[b]
+    out['step_idx'] = b
+    out['runtime_s'] = time.time() - started
+    if turn_jump is not None:
+        out['turn_events'] = np.asarray(turn_jump.events, dtype=np.float64).reshape(-1, 3)
+    return out

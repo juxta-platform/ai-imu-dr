@@ -3,8 +3,8 @@
 Stage 1 (caller): run the IEKF once on the raw IMU to get a velocity time series.
 Stage 2 (this module): each particle holds (x, y, heading_bias, heading_rate,
 vel_scale, blocked_ema, log_w).  A step rotates the IEKF velocity by the
-particle's heading_bias, scales it by vel_scale, integrates position, and the
-occupancy map reweights.
+particle's heading_bias, optionally scales it by vel_scale, integrates position,
+and the occupancy map reweights.
 
 Map array: 0 = free, 1 = occupied. Axis 0 is x and axis 1 is y, in metres from
 the grid origin. A sibling ``*_metadata.json`` may supply ``grid_cell_size_m``;
@@ -29,21 +29,21 @@ from utils_numpy_filter import NUMPYIEKF
 # ---------------------------------------------------------------------------
 
 class PfParams(object):
-    def __init__(self, num_particles=1000, init_pos_sigma_m=1.5, init_yaw_sigma_rad=0.20,
+    def __init__(self, num_particles=1000, init_pos_sigma_m=1.5, init_yaw_sigma_rad=0.50,
                  heading_walk_sigma_rad=0.004,
                  init_heading_rate_sigma_radps=0.012,
                  heading_rate_walk_sigma_radps=0.0004,
                  heading_rate_bound_radps=0.035,
-                 init_scale_mean=1.0, init_scale_sigma=0.15,
+                 use_scale=False, init_scale_mean=1.0, init_scale_sigma=0.15,
                  scale_walk_sigma=0.012, scale_bounds=(0.5, 2.0),
                  vel_noise_frac=0.25, vel_noise_floor_mps=0.02,
                  pos_noise_sigma_m=0.04,
                  blocked_penalty=3.0, blocked_ema_alpha=0.15,
-                 state_reversion_per_s=0.04,
+                 use_mean_reversion=False, state_reversion_per_s=0.04,
                  resample_ess_frac=0.25,
                  cluster_radius_m=2.5, cluster_switch_ratio=2.5,
                  roughen_pos_sigma_m=0.03, roughen_heading_sigma_rad=0.004,
-                 slide=True, wall_penalty_per_s=10.0, noise_per_s=False,
+                 slide=True, wall_penalty_per_s=10.0, noise_per_s=True,
                  seed=0x5EED1234):
         self.num_particles = int(num_particles)
         self.init_pos_sigma_m = float(init_pos_sigma_m)
@@ -52,6 +52,7 @@ class PfParams(object):
         self.init_heading_rate_sigma_radps = float(init_heading_rate_sigma_radps)
         self.heading_rate_walk_sigma_radps = float(heading_rate_walk_sigma_radps)
         self.heading_rate_bound_radps = float(heading_rate_bound_radps)
+        self.use_scale = bool(use_scale)
         self.init_scale_mean = float(init_scale_mean)
         self.init_scale_sigma = float(init_scale_sigma)
         self.scale_walk_sigma = float(scale_walk_sigma)
@@ -61,6 +62,7 @@ class PfParams(object):
         self.pos_noise_sigma_m = float(pos_noise_sigma_m)
         self.blocked_penalty = float(blocked_penalty)
         self.blocked_ema_alpha = float(blocked_ema_alpha)
+        self.use_mean_reversion = bool(use_mean_reversion)
         self.state_reversion_per_s = float(state_reversion_per_s)
         self.resample_ess_frac = float(resample_ess_frac)
         self.cluster_radius_m = float(cluster_radius_m)
@@ -81,7 +83,7 @@ class Particle(object):
     __slots__ = ('x', 'y', 'heading_bias', 'heading_rate', 'vel_scale',
                  'blocked_ema', 'log_w')
 
-    def __init__(self, x, y, heading_bias, heading_rate, vel_scale,
+    def __init__(self, x, y, heading_bias, heading_rate, vel_scale=1.0,
                  blocked_ema=0.0, log_w=0.0):
         self.x = float(x)
         self.y = float(y)
@@ -240,7 +242,7 @@ def load_occupancy_map(path, resolution=None, origin_xy=(0.0, 0.0), flipud=None,
             grid = np.flipud(grid)
     if resolution is None:
         raise ValueError(
-            'pass --res, or provide grid_cell_size_m in {}'.format(meta_path or path))
+            'provide grid_cell_size_m in {}'.format(meta_path or path))
 
     if np.issubdtype(grid.dtype, np.bool_):
         occupied = grid
@@ -302,9 +304,11 @@ def init_particles(occ, init_xy, params):
                 if occ.contains_free(tx, ty):
                     x, y = tx, ty
                     break
-        vel_scale = min(max(
-            params.init_scale_mean + _normal(rng, params.init_scale_sigma),
-            params.scale_bounds[0]), params.scale_bounds[1])
+        vel_scale = 1.0
+        if params.use_scale:
+            vel_scale = min(max(
+                params.init_scale_mean + _normal(rng, params.init_scale_sigma),
+                params.scale_bounds[0]), params.scale_bounds[1])
         particles.append(Particle(
             x=x, y=y,
             heading_bias=_normal(rng, params.init_yaw_sigma_rad),
@@ -317,13 +321,13 @@ def init_particles(occ, init_xy, params):
 # Propagate one particle
 # ---------------------------------------------------------------------------
 
-def step_particle(p, dt, vx, vy, occ, params, rng, mean_scale, mean_rate):
-    """Rotate IEKF velocity by heading_bias, scale, integrate, map check."""
+def step_particle(p, dt, vx, vy, occ, params, rng, mean_scale=1.0, mean_rate=0.0):
+    """Rotate IEKF velocity by heading_bias, optionally scale, integrate, map check."""
     prm = params
-    revert = prm.state_reversion_per_s * dt
-    k = math.sqrt(dt) if prm.noise_per_s else 1.0
+    k = 0.1 if prm.noise_per_s else 1.0
 
     # evolve heading rate
+    revert = prm.state_reversion_per_s * dt if prm.use_mean_reversion else 0.0
     p.heading_rate = min(max(
         p.heading_rate
         + revert * (mean_rate - p.heading_rate)
@@ -332,11 +336,12 @@ def step_particle(p, dt, vx, vy, occ, params, rng, mean_scale, mean_rate):
     p.heading_bias += p.heading_rate * dt + _normal(rng, k * prm.heading_walk_sigma_rad)
 
     # evolve vel scale
-    p.vel_scale = min(max(
-        p.vel_scale
-        + revert * (mean_scale - p.vel_scale)
-        + _normal(rng, k * prm.scale_walk_sigma),
-        prm.scale_bounds[0]), prm.scale_bounds[1])
+    if prm.use_scale:
+        p.vel_scale = min(max(
+            p.vel_scale
+            + revert * (mean_scale - p.vel_scale)
+            + _normal(rng, k * prm.scale_walk_sigma),
+            prm.scale_bounds[0]), prm.scale_bounds[1])
 
     # rotate and scale the IEKF velocity
     speed = math.hypot(vx, vy)
@@ -513,8 +518,11 @@ def pf_step(particles, vx, vy, dt, occ, params, rng, last_xy):
 
     Returns (particles, est) where est is the estimate dict.
     """
-    mean_scale = sum(p.vel_scale for p in particles) / len(particles)
-    mean_rate = sum(p.heading_rate for p in particles) / len(particles)
+    mean_scale = 1.0
+    mean_rate = 0.0
+    if params.use_mean_reversion:
+        mean_scale = sum(p.vel_scale for p in particles) / len(particles)
+        mean_rate = sum(p.heading_rate for p in particles) / len(particles)
 
     for part in particles:
         step_particle(part, dt, vx, vy, occ, params, rng, mean_scale, mean_rate)
