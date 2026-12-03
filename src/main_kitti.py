@@ -425,9 +425,26 @@ def test_filter(args, dataset):
     torch_iekf.filter_parameters = KITTIParameters()
     torch_iekf.set_param_attr()
 
-    torch_iekf.load(args, dataset)
-    iekf.set_learned_covariance(torch_iekf)
+    use_learned = not getattr(args, 'skip_learned_covariance', False) and \
+                  getattr(args, 'fixed_cov', None) is None
+    if use_learned:
+        torch_iekf.load(args, dataset)
+        iekf.set_learned_covariance(torch_iekf)
     iekf.zupt = getattr(args, "zupt", False)
+    iekf.no_reverse = getattr(args, "no_reverse", False)
+    iekf.no_reverse_outside = getattr(args, "no_reverse_outside", False)
+    iekf.use_game_rv = getattr(args, "use_game_rv", False)
+    iekf.game_rv_meas = getattr(args, "game_rv_meas", False)
+    iekf.game_rv_input = getattr(args, "game_rv_input", False)
+    iekf.no_reverse_slow_release = getattr(args, "no_reverse_slow_release", True)
+    iekf.init_yaw_uncertainty = getattr(args, "init_yaw_uncertainty", True)
+    iekf.init_vz_uncertainty = getattr(args, "init_vz_uncertainty", True)
+    if getattr(args, "zupt_window_s", None) is not None:
+        iekf.zupt_window_s = args.zupt_window_s
+    if getattr(args, "zaru_std", None) is not None:
+        iekf.zaru_std = args.zaru_std
+    if getattr(args, "zupt_gate_chi2", None) is not None:
+        iekf.zupt_gate_chi2 = args.zupt_gate_chi2
 
     for i in range(0, len(dataset.datasets)):
         dataset_name = dataset.dataset_name(i)
@@ -438,12 +455,18 @@ def test_filter(args, dataset):
                                                        to_numpy=True)
         N = None
         u_t = torch.from_numpy(u).double()
-        measurements_covs = torch_iekf.forward_nets(u_t)
-        measurements_covs = measurements_covs.detach().numpy()
+        fixed_cov = getattr(args, 'fixed_cov', None)
+        if fixed_cov is not None:
+            measurements_covs = np.tile(fixed_cov, (u.shape[0], 1))
+        elif use_learned:
+            measurements_covs = torch_iekf.forward_nets(u_t)
+            measurements_covs = measurements_covs.detach().numpy()
+        else:
+            measurements_covs = np.tile([iekf.cov_lat, iekf.cov_up], (u.shape[0], 1))
         start_time = time.time()
         Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i = iekf.run(t, u, measurements_covs,
                                                                    v_gt, p_gt, N,
-                                                                   ang_gt[0])
+                                                                   ang_gt[0], ang_gt=ang_gt)
         diff_time = time.time() - start_time
         print("Execution time: {:.2f} s (sequence time: {:.2f} s)".format(diff_time,
                                                                           t[-1] - t[0]))
@@ -454,6 +477,10 @@ def test_filter(args, dataset):
             }
         if iekf.zupt_mask is not None:
             mondict['zupt'] = iekf.zupt_mask
+        if getattr(iekf, 'nr_clamp', None) is not None:
+            mondict['nr_clamp'] = iekf.nr_clamp
+            mondict['nr_clear'] = iekf.nr_clear
+            mondict['nr_dir'] = iekf.nr_dir
         dataset.dump(mondict, args.path_results, dataset_name + "_filter.p")
 
 

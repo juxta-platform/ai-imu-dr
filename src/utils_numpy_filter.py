@@ -52,6 +52,40 @@ class NUMPYIEKF:
         self.zupt_gravity_tol = 0.5  # m/s^2, |mean specific-force| vs gravity
         self.zupt_cov = 1e-2  # (m/s)^2
         self.zupt_mask = None
+        # Zero angular-rate update: during ZUPT, the gyro reading = gyro bias + noise.
+        # Off by default.  Set to e.g. 0.02 (rad/s) to enable.
+        self.zaru_std = None
+        # Skip a ZUPT sample when its innovation d^2/dof exceeds this threshold.
+        self.zupt_gate_chi2 = None
+        self.n_zupt_gated = 0
+        # Use game_rv attitude directly instead of gyro integration.
+        self.use_game_rv = False
+        # game_rv as the attitude input: attitude and gyro bias leave the error state (their P rows
+        # stay zero), the gyro is only used for ZUPT detection and the lever-arm term.
+        self.game_rv_input = False
+        self.game_rv_input_std_deg = 0.5  # game_rv tilt error, enters as accel noise g*sigma
+        self.init_yaw_uncertainty = True
+        self.init_vz_uncertainty = True
+        # game_rv roll/pitch as a Kalman measurement; yaw is left to the filter.
+        self.game_rv_meas = False
+        self.game_rv_std_deg = 2.0  # per-update roll/pitch noise
+        self.game_rv_every = 10  # samples between attitude updates; game_rv errors are time-correlated
+        self._ang_meas = None
+        # No-reverse constraint: body-x speed may not change sign without a stop.
+        self.no_reverse = False
+        self.no_reverse_outside = False  # clamp velocity after the update; P is not changed
+        self.no_reverse_cov = 1e-2  # (m/s)^2, same as ZUPT
+        self.no_reverse_lock_speed = 2.0  # m/s, |body-x| needed to lock the travel direction
+        self.no_reverse_lock_s = 2.0  # s above lock speed with one sign before locking
+        self.no_reverse_stop_speed = 0.5  # m/s, |body-x| below this counts as stopped
+        self.no_reverse_stop_s = 2.0  # s below stop speed that clears the lock without ZUPT
+        self.no_reverse_slow_release = True  # False: only ZUPT clears the lock
+        self._nr_lock_n = 200
+        self._nr_stop_n = 200
+        self._nr_direction = 0  # 0=unknown; else sign of body-x travel since last stop
+        self._nr_pending_sign = 0
+        self._nr_pending_n = 0
+        self._nr_slow_n = 0
 
     class Parameters:
         g = np.array([0, 0, -9.80665])
@@ -157,7 +191,7 @@ class NUMPYIEKF:
             gdev < self.zupt_gravity_tol)
         return still
 
-    def run(self, t, u, measurements_covs, v_mes, p_mes, N, ang0):
+    def run(self, t, u, measurements_covs, v_mes, p_mes, N, ang0, ang_gt=None):
         dt = t[1:] - t[:-1]  # (s)
         if N is None:
             N = u.shape[0]
@@ -165,13 +199,31 @@ class NUMPYIEKF:
         if self.zupt:
             self.zupt_mask = self.detect_zupt(t, u)
             print("ZUPT on {:.1f}% of samples".format(100.0 * np.mean(self.zupt_mask)))
+        # Precompute game_rv rotations when using direct attitude replacement.
+        Rot_gt_all = None
+        if self.game_rv_input:
+            self.Q = self.Q.copy()
+            self.Q[:3, :3] = 0
+            self.Q[6:9, 6:9] = 0
+        if (self.use_game_rv or self.game_rv_input) and ang_gt is not None:
+            Rot_gt_all = np.zeros((N, 3, 3))
+            for j in range(N):
+                Rot_gt_all[j] = self.from_rpy(ang_gt[j, 0], ang_gt[j, 1], ang_gt[j, 2])
+        self._ang_meas = ang_gt if self.game_rv_meas else None
         Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P = self.init_run(dt, u, p_mes, v_mes,
                                        ang0, N)
+        self.nr_clamp = np.zeros(N, dtype=bool)
+        self.nr_clear = np.zeros(N, dtype=np.int8)
+        self.nr_dir = np.zeros(N, dtype=np.int8)
 
         for i in range(1, N):
             Rot[i], v[i], p[i], b_omega[i], b_acc[i], Rot_c_i[i], t_c_i[i], P = \
                 self.propagate(Rot[i-1], v[i-1], p[i-1], b_omega[i-1], b_acc[i-1], Rot_c_i[i-1],
                                t_c_i[i-1], P, u[i], dt[i-1])
+
+            # Replace propagated attitude with game_rv directly.
+            if Rot_gt_all is not None:
+                Rot[i] = Rot_gt_all[i]
 
             zupt_i = self.zupt_mask is not None and bool(self.zupt_mask[i])
             Rot[i], v[i], p[i], b_omega[i], b_acc[i], Rot_c_i[i], t_c_i[i], P = \
@@ -188,18 +240,32 @@ class NUMPYIEKF:
     def init_run(self, dt, u, p_mes, v_mes, ang0, N):
         Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i = self.init_saved_state(dt, N, ang0)
         Rot[0] = self.from_rpy(ang0[0], ang0[1], ang0[2])
-        v[0] = v_mes[0]
+        # v[0] stays at zero; initial velocity uncertainty covers the true range.
         P = self.init_covariance()
+        dt_med = np.median(dt) if len(dt) else 0.01
+        self._nr_lock_n = max(1, int(round(self.no_reverse_lock_s / dt_med)))
+        self._nr_stop_n = max(1, int(round(self.no_reverse_stop_s / dt_med)))
+        self._nr_direction = 0
+        self._nr_pending_sign = 0
+        self._nr_pending_n = 0
+        self._nr_slow_n = 0
         return Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P
 
     def init_covariance(self):
         P = np.zeros((self.P_dim, self.P_dim))
-        P[:2, :2] = self.cov_Rot0*self.Id2  # no yaw error
-        P[3:5, 3:5] = self.cov_v0*self.Id2
+        P[:3, :3] = self.cov_Rot0*self.Id3  # roll, pitch, and yaw uncertainty
+        P[3:6, 3:6] = self.cov_v0*self.Id3  # full 3D velocity uncertainty
+        if not self.init_yaw_uncertainty:
+            P[2, 2] = 0
+        if not self.init_vz_uncertainty:
+            P[5, 5] = 0
         P[9:12, 9:12] = self.cov_b_omega0*self.Id3
         P[12:15, 12:15] = self.cov_b_acc0*self.Id3
         P[15:18, 15:18] = self.cov_Rot_c_i0*self.Id3
         P[18:21, 18:21] = self.cov_t_c_i0*self.Id3
+        if self.game_rv_input:
+            P[:3, :3] = 0
+            P[9:12, 9:12] = 0
         return P
 
     def init_saved_state(self, dt, N, ang0):
@@ -255,6 +321,9 @@ class NUMPYIEKF:
         F_cube = F_square.dot(F)
         Phi = self.IdP + F + 1/2*F_square + 1/6*F_cube
         P = Phi.dot(P_prev + G.dot(self.Q).dot(G.T)).dot(Phi.T)
+        if self.game_rv_input:
+            sigma_a = np.linalg.norm(self.g) * np.deg2rad(self.game_rv_input_std_deg)
+            P[3:6, 3:6] += (sigma_a * dt) ** 2 * self.Id3
         return P
 
     def update(self, Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, u, i, measurement_cov, zupt=False):
@@ -289,9 +358,59 @@ class NUMPYIEKF:
             H[:, 18:21] = -Omega[1:]
             r = - v_body[1:]
             R = np.diag(measurement_cov)
+        if self.no_reverse and not self.no_reverse_outside and not zupt and \
+                self._nr_direction * v_body[0] < 0:
+            H, r, R = self.no_reverse_rows(H, r, R, Rot_body, H_v_imu, H_t_c_i, Omega, v_body, i)
+        if self._ang_meas is not None and i % self.game_rv_every == 0:
+            H, r, R = self.game_rv_rows(Rot, i, H, r, R)
+        if self.zupt_gate_chi2 is not None and zupt:
+            S = H.dot(P).dot(H.T) + R
+            if float(r.dot(np.linalg.solve(S, r))) / len(r) > self.zupt_gate_chi2:
+                self.n_zupt_gated += 1
+                if self.no_reverse:
+                    self.no_reverse_step(Rot, v, Rot_c_i, zupt, i)
+                return Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P
+        if self.zaru_std is not None and zupt:
+            H_w = np.zeros((3, self.P_dim))
+            H_w[:, 9:12] = self.Id3
+            H = np.vstack([H, H_w])
+            r = np.concatenate([r, u[:3] - b_omega])
+            R = scipy.linalg.block_diag(R, self.zaru_std ** 2 * self.Id3)
         Rot_up, v_up, p_up, b_omega_up, b_acc_up, Rot_c_i_up, t_c_i_up, P_up = \
             self.state_and_cov_update(Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, H, r, R)
+
+        if self.no_reverse:
+            self.no_reverse_step(Rot_up, v_up, Rot_c_i_up, zupt, i)
+
         return Rot_up, v_up, p_up, b_omega_up, b_acc_up, Rot_c_i_up, t_c_i_up, P_up
+
+    def no_reverse_rows(self, H, r, R, Rot_body, H_v_imu, H_t_c_i, Omega, v_body, i):
+        """Append body-x speed = 0 (the forward row of ZUPT) when the speed has the wrong sign."""
+        if i < len(self.nr_clamp):
+            self.nr_clamp[i] = True
+        H_x = np.zeros((1, self.P_dim))
+        H_x[0, 3:6] = Rot_body.T[0]
+        H_x[0, 15:18] = H_v_imu[0]
+        H_x[0, 9:12] = H_t_c_i[0]
+        H_x[0, 18:21] = -Omega[0]
+        H = np.vstack([H, H_x])
+        r = np.concatenate([r, [-v_body[0]]])
+        R = scipy.linalg.block_diag(R, [[self.no_reverse_cov]])
+        return H, r, R
+
+    def game_rv_rows(self, Rot, i, H, r, R):
+        """Append game_rv roll/pitch rows. Error is left (nav frame): Rot_true = exp(xi_R) Rot,
+        so tilt is xi_R[0:2]. The measured attitude takes the filter's yaw so yaw is not observed."""
+        roll, pitch = self._ang_meas[i, 0], self._ang_meas[i, 1]
+        yaw = self.to_rpy(Rot)[2]
+        dR = self.from_rpy(roll, pitch, yaw).dot(Rot.T)
+        xi = 0.5 * np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]])
+        H_att = np.zeros((2, self.P_dim))
+        H_att[:, :2] = self.Id2
+        H = np.vstack([H, H_att])
+        r = np.concatenate([r, xi[:2]])
+        R = scipy.linalg.block_diag(R, (np.deg2rad(self.game_rv_std_deg) ** 2) * self.Id2)
+        return H, r, R
 
     @staticmethod
     def state_and_cov_update(Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, H, r, R):
@@ -317,6 +436,63 @@ class NUMPYIEKF:
         P_up = I_KH.dot(P).dot(I_KH.T) + K.dot(R).dot(K.T)
         P_up = (P_up + P_up.T)/2
         return Rot_up, v_up, p_up, b_omega_up, b_acc_up, Rot_c_i_up, t_c_i_up, P_up
+
+    def no_reverse_step(self, Rot, v, Rot_c_i, zupt, i):
+        """Track the travel direction and the stops that release it. Unless no_reverse_outside,
+        the constraint itself is applied in the Kalman update by no_reverse_rows."""
+        if zupt:
+            if self._nr_direction != 0 and i < len(self.nr_clear):
+                self.nr_clear[i] = 2
+            self._nr_direction = 0
+            self._nr_pending_sign = 0
+            self._nr_pending_n = 0
+            self._nr_slow_n = 0
+            return
+        if i < len(self.nr_dir):
+            self.nr_dir[i] = self._nr_direction
+        x_body = Rot.dot(Rot_c_i)[:, 0]
+        v_fwd = float(x_body.dot(v))
+        if self.no_reverse_outside and self._nr_direction != 0 and self._nr_direction * v_fwd < 0:
+            if i < len(self.nr_clamp):
+                self.nr_clamp[i] = True
+            v -= x_body * v_fwd
+            v_fwd = 0.0
+        if abs(v_fwd) < self.no_reverse_stop_speed:
+            self._nr_slow_n += 1
+            if self.no_reverse_slow_release and self._nr_slow_n >= self._nr_stop_n and \
+                    self._nr_direction != 0:
+                if i < len(self.nr_clear):
+                    self.nr_clear[i] = 1
+                self._nr_direction = 0
+        else:
+            self._nr_slow_n = 0
+        if self._nr_direction == 0:
+            s = int(np.sign(v_fwd)) if abs(v_fwd) > self.no_reverse_lock_speed else 0
+            if s != 0 and s == self._nr_pending_sign:
+                self._nr_pending_n += 1
+                if self._nr_pending_n >= self._nr_lock_n:
+                    self._nr_direction = s
+                    self._nr_pending_sign = 0
+                    self._nr_pending_n = 0
+            else:
+                self._nr_pending_sign = s
+                self._nr_pending_n = 1 if s != 0 else 0
+
+    def output_only_reverse(self, t, Rot, v, p, Rot_c_i):
+        """Reverse rule applied to the output only: same state machine, no feedback into the filter."""
+        zupt = self.zupt_mask if self.zupt_mask is not None else np.zeros(len(t), dtype=bool)
+        n = len(t)
+        self.no_reverse_outside = True
+        self.nr_clamp = np.zeros(n, dtype=bool)
+        self.nr_clear = np.zeros(n, dtype=np.int8)
+        self.nr_dir = np.zeros(n, dtype=np.int8)
+        self._nr_direction = self._nr_pending_sign = self._nr_pending_n = self._nr_slow_n = 0
+        v_out = v.copy()
+        for i in range(n):
+            self.no_reverse_step(Rot[i], v_out[i], Rot_c_i[i], bool(zupt[i]), i)
+        dt = np.diff(t, prepend=t[0])
+        p_out = p + np.cumsum((v_out - v) * dt[:, None], axis=0)
+        return v_out, p_out
 
     @staticmethod
     def skew(x):

@@ -41,6 +41,7 @@ class PhoneArgs():
     estimate_mount = False  # set True with --estimate-mount
     mount_rpy_deg = None   # fixed phone->car rotation as [roll, pitch, yaw] in degrees
     zupt = True  # IMU-only zero-velocity update while the phone is still
+    fixed_cov = None  # [cov_lat, cov_up] to bypass MesNet; None = use learned net
 
 
 def parse_cli():
@@ -55,6 +56,15 @@ def parse_cli():
     parser.add_argument(
         '--mount-rpy', nargs=3, type=float, metavar=('ROLL', 'PITCH', 'YAW'),
         help='Rotate IMU and attitude by this fixed phone->car roll pitch yaw, in degrees.')
+    parser.add_argument(
+        '--fixed-cov', nargs=2, type=float, metavar=('COV_LAT', 'COV_UP'),
+        help='Use fixed measurement covariances instead of the learned MesNet.')
+    parser.add_argument(
+        '--zupt-window', type=float, default=None, dest='zupt_window_s',
+        help='ZUPT detector window in seconds (default: 1.0).')
+    parser.add_argument(
+        '--zaru-std', type=float, default=None,
+        help='Zero angular-rate update noise during stops, rad/s (default: off).')
     parser.set_defaults(estimate_mount=False)
     return parser.parse_args()
 
@@ -84,6 +94,15 @@ if __name__ == '__main__':
     if cli.mount_rpy is not None:
         args.mount_rpy_deg = cli.mount_rpy
         args.estimate_mount = False  # user supplied the rotation, skip estimation
+    if cli.fixed_cov is not None:
+        args.fixed_cov = cli.fixed_cov
+        args.skip_learned_covariance = True
+        tag = 'fixed_{}_{}'.format(cli.fixed_cov[0], cli.fixed_cov[1])
+        args.path_results = os.path.join(args._repo_root, 'results', 'fixed_cov', tag)
+    if cli.zupt_window_s is not None:
+        args.zupt_window_s = cli.zupt_window_s
+    if cli.zaru_std is not None:
+        args.zaru_std = cli.zaru_std
     csv_arg = cli.csv
     if csv_arg:
         csv_path = os.path.abspath(csv_arg)
