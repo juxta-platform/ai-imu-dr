@@ -295,7 +295,7 @@ table{border-collapse:collapse;width:100%;margin:16px 0}th,td{text-align:right;p
 <span style="color:#1976d2">Blue: IEKF</span> ·
 <span style="color:#248c46">Green: GPS</span></p>
 <p>x is east and y is north, in metres. Particle dots are the cloud after the map
-update and before resampling, not persistent identities.</p>
+update and resampling, not persistent identities.</p>
 <p><label>Particle state <select id="state"></select></label>
 <span id="scale"></span></p>
 <canvas id="map"></canvas><p>

@@ -212,6 +212,32 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta):
     return mode, prep, out, frames
 
 
+def _result_tag(name, mode, cli, rot_deg):
+    """Stem including the stop window, gyro-bias update, covariance, and reverse rule."""
+    tag = '{}_{}_s{}'.format(name, mode, cli.seed)
+    if cli.no_zupt:
+        tag += '_nozupt'
+    else:
+        tag += '_zupt{:g}'.format(cli.zupt_window_s)
+        tag += '_nozaru' if cli.no_zaru else '_zaru{:g}'.format(cli.zaru_std)
+    tag += '_cov{:g}_{:g}'.format(cli.fixed_cov[0], cli.fixed_cov[1])
+    if cli.no_reverse:
+        tag += '_norev'
+    elif cli.no_reverse_outside:
+        tag += '_norevout'
+    elif cli.output_reverse:
+        tag += '_outrev'
+    if cli.scale:
+        tag += '_scale'
+    if cli.turn_jump:
+        tag += '_turn'
+    if cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
+        tag += '_mag'
+    if rot_deg is not None:
+        tag += '_aligned'
+    return tag
+
+
 def main():
     cli = parse_cli()
     name, t, ang_gt, p_gt, v_gt, u, lla0 = load_recording(cli)
@@ -261,15 +287,7 @@ def main():
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     out_dir = os.path.abspath(cli.out) if cli.out else os.path.join(repo, 'results', 'kf_pf')
     os.makedirs(out_dir, exist_ok=True)
-    tag = '{}_{}_s{}'.format(name, mode, cli.seed)
-    if cli.scale:
-        tag += '_scale'
-    if cli.turn_jump:
-        tag += '_turn'
-    if cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
-        tag += '_mag'
-    if rot_deg is not None:
-        tag += '_aligned'
+    tag = _result_tag(name, mode, cli, rot_deg)
     np.savez(os.path.join(out_dir, tag + '.npz'), t=t, p_enu=p_enu, p_gt=p_gt, v_kf=v)
     result = dict(traj=name, mode=mode, seed=cli.seed, ate_m=ate, rte60_m=rte, final_m=end, jumps=jumps,
                   heading_deg=pf_score.heading_deg, speed_scale=pf_score.speed_scale,

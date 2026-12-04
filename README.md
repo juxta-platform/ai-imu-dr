@@ -102,7 +102,7 @@ python3 pf/run_kf_pf.py path/to/recording.csv --map map.npy --centreline roads.j
 
 The default mode lets particles slide along occupied cells. `--scale`, `--turn-jump`, and `--mag-road-weight` / `--mag-bias-weight` apply to `--centreline`. The magnetometer weights stay off unless they are set. `--start-align` rotates the Kalman velocity by the GPS start-alignment angle before the particle filter.
 
-The command prints ATE, the final error, the 60 s RTE, the jump count, the heading error, and the speed scale, for the particle filter and for the Kalman filter. Position error uses every 10th sample, with no alignment. Files land in `results/kf_pf/<name>_<mode>_s<seed>.json`, plus a `.npz` of the trajectories and a `_particles.html` replay. The name includes the mode and the seed. It does not include the ZUPT window or ZARU, so two Kalman settings with the same mode and seed overwrite those files. `--out` chooses another directory.
+The command prints ATE, the final error, the 60 s RTE, the jump count, the heading error, and the speed scale, for the particle filter and for the Kalman filter. Position error uses every 10th sample, with no alignment. Files land in `results/kf_pf/<name>_<mode>_s<seed>_zupt<window>_zaru<std>_cov<lat>_<up>.json`, plus a `.npz` of the trajectories and a `_particles.html` replay. ZUPT off is `_nozupt`. ZARU off is `_nozaru`. The reverse rule adds `_norev`, `_norevout`, or `_outrev`. `--out` chooses another directory.
 
 `main_pf.py` steps the Kalman filter and the particle filter once per IMU sample, and it needs `iekfnets.p`. The 10 Hz particle filter is `pf/run_kf_pf.py`.
 
