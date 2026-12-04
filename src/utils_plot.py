@@ -24,11 +24,18 @@ def results_filter(args, dataset):
 
         # get data
         t, ang_gt, p_gt, v_gt, u = dataset.get_data(dataset_name)
-        # get data for nets
-        u_normalized = dataset.normalize(u).numpy()
-        # shift for better viewing
-        u_normalized[:, [0, 3]] += 5
-        u_normalized[:, [2, 5]] -= 5
+        # Learned-net runs plot the normalized net input. Fixed covariance
+        # does not use that net, so it does not need normalize_factors.p.
+        if getattr(args, "fixed_cov", None) is None:
+            u_normalized = dataset.normalize(u).numpy()
+            u_normalized[:, [0, 3]] += 5
+            u_normalized[:, [2, 5]] -= 5
+            gyro_label = r'Normalized gyro measurements'
+            acc_label = r'Normalized accelerometer measurements'
+        else:
+            u_normalized = u.cpu().numpy()
+            gyro_label = r'Gyro measurements'
+            acc_label = r'Accelerometer measurements'
 
         t = (t - t[0]).numpy()
         u = u.cpu().numpy()
@@ -149,10 +156,8 @@ def results_filter(args, dataset):
         axs5[0].set(xlabel='time (s)', ylabel=r' $\mathrm{cov}(\mathbf{y}_{n})$ (log scale)',
                      title="Covariance on the zero lateral and vertical velocity measurements (log "
                            "scale)")
-        axs5[1].set(xlabel='time (s)', ylabel=r'Normalized gyro measurements',
-                     title="Normalized gyro measurements")
-        axs5[2].set(xlabel='time (s)', ylabel=r'Normalized accelerometer measurements',
-                   title="Normalized accelerometer measurements")
+        axs5[1].set(xlabel='time (s)', ylabel=gyro_label, title=gyro_label)
+        axs5[2].set(xlabel='time (s)', ylabel=acc_label, title=acc_label)
         axs6[0].set(xlabel='time (s)', ylabel=r'$\omega^x_n, \omega^y_n, \omega^z_n$ (rad/s)',
                     title="Gyrometer")
         axs6[1].set(xlabel='time (s)', ylabel=r'$a^x_n, a^y_n, a^z_n$ (m/$\mathrm{s}^2$)',
