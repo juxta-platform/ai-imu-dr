@@ -578,7 +578,7 @@ def main():
         if road is None:
             particles, est = pf_step(particles, vx_map, vy_map, dt_i, pf_map, params, rng, last_xy)
         else:
-            particles, est = pf_step_road(
+            particles, est, _gps_applied = pf_step_road(
                 particles, vx_map, vy_map, dt_i, road, params, rng, last_xy)
         out_p[i] = est['p']
         out_hb[i] = est['heading_bias']

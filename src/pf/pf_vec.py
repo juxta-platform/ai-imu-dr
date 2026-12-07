@@ -15,7 +15,7 @@ roughening draws per child), so with the default options the filter consumes the
 same random numbers as the original and differs only by floating-point rounding
 (sin/cos, hypot).
 
-Two options, both OFF by default (legacy model):
+Three options, all OFF by default (legacy model):
 
 ``rate_hz``  PF step rate. ``None``: one PF step per IMU sample, ``dt = t[i]-t[i-1]``,
     velocity ``v[i]``. A number: steps are placed on the time grid ``t0 + k/rate_hz``
@@ -41,6 +41,12 @@ Two options, both OFF by default (legacy model):
     Resample roughening is per resampling event (not per second) and is unchanged;
     ``wall_penalty_per_s`` is already per second.
 
+``gps_xy``  map-frame GPS positions, one row per sample of ``t``, with ``gps_accuracy``
+    in metres. Every ``GPS_INTERVAL_S`` (60 s) particles inside that accuracy circle
+    keep their log weight. Particles outside it are down-weighted by a Gaussian in
+    the distance past the circle. Positions are not moved. The start fix is already
+    the initial pose, so the first update is at 60 s.
+
 Functions are ordered as they are called in the run loop.
 """
 import math
@@ -63,6 +69,7 @@ from scipy.spatial import cKDTree  # noqa: E402
 
 DT_REF = 0.01  # s, legacy per-sample interval that the PfParams noise values refer to
 BLOCKED_MIN_FRAC = 1e-3  # a particle counts as blocked in the diagnostics above this fraction
+GPS_INTERVAL_S = 60.0
 
 def _default_maps():
     base = os.environ.get('AI_IMU_MAP_DIR', '')
@@ -424,11 +431,47 @@ def maybe_resample_vec(S, weights, ess, rng, pf_map, params):
 
 
 # ---------------------------------------------------------------------------
+# GPS weight (position likelihood only)
+# ---------------------------------------------------------------------------
+
+def gps_due(t_i, t0, last_minute, interval_s=GPS_INTERVAL_S):
+    """(minute, due). Minute 0 is the initial pose, so the first fix is at ``interval_s``."""
+    minute = int(math.floor((float(t_i) - float(t0)) / interval_s + 1e-9))
+    if minute <= last_minute:
+        return last_minute, False
+    return minute, True
+
+
+def weight_gps(state_or_particles, gps_xy, radius_m):
+    """Flat-top GPS likelihood: constant inside the accuracy circle, Gaussian decay outside.
+
+    Particles within ``radius_m`` of the fix keep their log weight. Particles outside
+    are penalised by ``-0.5 * ((d - radius) / radius)^2`` where d is the distance to
+    the fix. The radius doubles as the Gaussian sigma for the tail. Positions are not
+    written. Returns False (weights unchanged) when the radius is unusable.
+    """
+    radius_m = float(radius_m)
+    if not math.isfinite(radius_m) or radius_m <= 0.0:
+        return False
+    if isinstance(state_or_particles, PfState):
+        d = np.hypot(state_or_particles.x - gps_xy[0], state_or_particles.y - gps_xy[1])
+        excess = np.maximum(d - radius_m, 0.0)
+        state_or_particles.log_w = state_or_particles.log_w - 0.5 * (excess / radius_m) ** 2
+        return True
+    for part in state_or_particles:
+        d = math.hypot(part.x - gps_xy[0], part.y - gps_xy[1])
+        excess = max(d - radius_m, 0.0)
+        part.log_w = part.log_w - 0.5 * (excess / radius_m) ** 2
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Run loop
 # ---------------------------------------------------------------------------
 
 def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=False, snapper=None,
-           snap_sigma=8.0, observe=None):
+           snap_sigma=8.0, observe=None, gps_xy=None, gps_accuracy=None,
+           gps_interval_s=GPS_INTERVAL_S):
     """Run the PF over a KF velocity sequence (map frame, 100 Hz).
 
     Returns dict with step times ``t_step`` (S,), map-frame estimate ``p_map`` (S, 2) and
@@ -440,9 +483,22 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     If ``snapper`` is a CentrelineSnapper, after each propagation every particle is snapped
     to the nearest centreline point and the pre-snap distance penalises the weight
     (Gaussian, sigma = ``snap_sigma`` m).
+
+    ``gps_xy`` is map-frame GPS aligned with ``t``. ``gps_accuracy`` is the radius, in
+    metres, at each sample. On each ``gps_interval_s`` boundary, particles inside that
+    circle share one GPS weight and particles outside it are down-weighted.
     """
     started = time.time()
     t = np.asarray(t, dtype=np.float64)
+    if gps_xy is not None:
+        gps_xy = np.asarray(gps_xy, dtype=np.float64)
+        if gps_xy.shape[0] != len(t):
+            raise ValueError('gps_xy length {} != t length {}'.format(gps_xy.shape[0], len(t)))
+        if gps_accuracy is None:
+            raise ValueError('gps_accuracy is required with gps_xy')
+        gps_accuracy = np.asarray(gps_accuracy, dtype=np.float64).reshape(-1)
+        if gps_accuracy.shape[0] != len(t):
+            raise ValueError('gps_accuracy length {} != t length {}'.format(gps_accuracy.shape[0], len(t)))
     b = step_schedule(t, rate_hz)
     dts, vxs, vys = step_inputs(t, v_map, b, rate_hz)
     S, rng, center = init_state(pf_map, init_xy, params)
@@ -473,6 +529,8 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     if observe is not None:
         observe(0, S)
     last_xy = est['xy']
+    gps_minute = 0
+    n_gps = 0
     for i in range(1, m):
         blocked = step_particles(S, float(dts[i - 1]), float(vxs[i - 1]), float(vys[i - 1]),
                                  pf_map, params, rng, continuous_noise)
@@ -481,6 +539,12 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
             S.log_w -= 0.5 * (dist / snap_sigma) ** 2
             S.x = nx
             S.y = ny
+        if gps_xy is not None:
+            gps_minute, due = gps_due(t[b[i]], t[0], gps_minute, gps_interval_s)
+            if due:
+                xy = gps_xy[b[i], :2]
+                if np.isfinite(xy).all() and weight_gps(S, xy, gps_accuracy[b[i]]):
+                    n_gps += 1
         est, weights = estimate_cloud_vec(S, pf_map, last_xy, params)
         S_est = S
         S, uniq = maybe_resample_vec(S, weights, est['ess'], rng, pf_map, params)
@@ -491,6 +555,7 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     out['t_step'] = t[b]
     out['step_idx'] = b
     out['runtime_s'] = time.time() - started
+    out['n_gps'] = n_gps
     out['final_state'] = S
     return out
 

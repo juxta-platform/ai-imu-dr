@@ -540,18 +540,24 @@ def maybe_resample_road(particles, rng, graph, params):
     return children
 
 
-def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, mag=None, mag_yaw=math.nan):
+def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, mag=None, mag_yaw=math.nan,
+                 gps_xy=None, gps_radius_m=None):
     for part in particles:
         step_road_particle(part, dt, vx, vy, graph, params, rng, mag, mag_yaw)
     if turn is not None:
         turn.step(particles, vx, vy, dt, rng)
+    gps_applied = False
+    if gps_xy is not None:
+        import pf_vec
+        gps_applied = pf_vec.weight_gps(particles, gps_xy, gps_radius_m)
     est = estimate_road(particles, last_xy, params)
     particles = maybe_resample_road(particles, rng, graph, params)
-    return particles, est
+    return particles, est, gps_applied
 
 
 def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_noise=False, turn=None,
-                   mag=None, mag_yaw=None, observe=None):
+                   mag=None, mag_yaw=None, observe=None, gps_xy=None, gps_accuracy=None,
+                   gps_interval_s=None):
     """Run the centreline PF end-to-end.
     ``turn`` / ``mag``: None, or TurnJump / MagAid keyword overrides (a dict, {} for its defaults).
     ``mag_yaw``: magnetometer heading per sample, rad (needed with ``mag``)."""
@@ -590,6 +596,18 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
     if observe is not None:
         observe(0, particles)
     last_xy = est['xy']
+    if gps_xy is not None:
+        gps_xy = np.asarray(gps_xy, dtype=np.float64)
+        if gps_xy.shape[0] != len(t):
+            raise ValueError('gps_xy length {} != t length {}'.format(gps_xy.shape[0], len(t)))
+        if gps_accuracy is None:
+            raise ValueError('gps_accuracy is required with gps_xy')
+        gps_accuracy = np.asarray(gps_accuracy, dtype=np.float64).reshape(-1)
+        if gps_accuracy.shape[0] != len(t):
+            raise ValueError('gps_accuracy length {} != t length {}'.format(gps_accuracy.shape[0], len(t)))
+    gps_interval_s = pf_vec.GPS_INTERVAL_S if gps_interval_s is None else gps_interval_s
+    gps_minute = 0
+    n_gps = 0
     for i in range(1, m):
         dt = float(dts[i - 1])
         if continuous_noise:
@@ -597,10 +615,23 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
             step_prm.heading_walk_sigma_rad = params.heading_walk_sigma_rad * r
             step_prm.heading_rate_walk_sigma_radps = params.heading_rate_walk_sigma_radps * r
             step_prm.scale_walk_sigma = params.scale_walk_sigma * r
+        gps_fix = None
+        gps_radius = None
+        if gps_xy is not None:
+            gps_minute, due = pf_vec.gps_due(t[b[i]], t[0], gps_minute, gps_interval_s)
+            if due:
+                xy = gps_xy[b[i], :2]
+                if np.isfinite(xy).all():
+                    gps_fix = xy
+                    gps_radius = float(gps_accuracy[b[i]])
         cloud = particles
-        particles, est = pf_step_road(particles, float(vxs[i - 1]), float(vys[i - 1]), dt, graph,
-                                      step_prm, rng, last_xy, turn_jump, mag_aid,
-                                      math.nan if mag_aid is None else float(mag_yaw[b[i]]))
+        particles, est, gps_applied = pf_step_road(
+            particles, float(vxs[i - 1]), float(vys[i - 1]), dt, graph,
+            step_prm, rng, last_xy, turn_jump, mag_aid,
+            math.nan if mag_aid is None else float(mag_yaw[b[i]]),
+            gps_xy=gps_fix, gps_radius_m=gps_radius)
+        if gps_applied:
+            n_gps += 1
         record(i, est, cloud, particles is not cloud)
         if observe is not None:
             observe(i, particles)
@@ -608,6 +639,7 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
     out['t_step'] = t[b]
     out['step_idx'] = b
     out['runtime_s'] = time.time() - started
+    out['n_gps'] = n_gps
     if turn_jump is not None:
         out['turn_events'] = np.asarray(turn_jump.events, dtype=np.float64).reshape(-1, 3)
     return out
