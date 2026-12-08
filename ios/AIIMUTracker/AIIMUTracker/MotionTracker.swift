@@ -14,6 +14,7 @@ struct TrackUpdate {
     var roadPoint: SIMD2<Double>? = nil
     var roadNote: String? = nil
     var clearRoadNote = false
+    var gpsSpawned = false
 }
 
 final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
@@ -33,6 +34,9 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published var roadNote: String?
     @Published var useGPS = false
     @Published var useMag = false
+    @Published var recordingURL: URL?
+    @Published var recordedSamples = 0
+    @Published var gpsSpawnCount = 0
     let northUp: Bool
 
     private let motion = CMMotionManager()
@@ -54,8 +58,22 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     private var sampleCount = 0
     private var generation = 0
     private var lastFix: CLLocation?
+    private var logFix: CLLocation?
+    private var logHeading: CLHeading?
     private var declination = 0.0
     private var declinationFrozen = false
+    private var haveDeclination = false
+    private var pressureKPa = Double.nan
+    private var baroAltitude = Double.nan
+    private let altimeter = CMAltimeter()
+    private let altimeterQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "aiimu.altimeter"
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+    private let recorder = DriveRecorder()
+    private var recordSession = 0
     private let roadQueue = DispatchQueue(label: "aiimu.roads")
     private let roads = RoadStore()
     private var graph: RoadGraph?
@@ -76,6 +94,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     private var gpsEast = 0.0
     private var gpsNorth = 0.0
     private var gpsWeight = false
+    private var gpsSpawn = false
     private var magWeight = false
     private var magYaw = Double.nan
     private var gpsAccuracy = -1.0
@@ -95,6 +114,9 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         }
         super.init()
         if !northUp { alignReady = true }
+        recorder.onSamples = { [weak self] count in
+            DispatchQueue.main.async { self?.recordedSamples = count }
+        }
         location.delegate = self
         location.desiredAccuracy = kCLLocationAccuracyBest
         location.headingFilter = 5
@@ -105,6 +127,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         location.requestWhenInUseAuthorization()
         location.startUpdatingLocation()
         location.startUpdatingHeading()
+        startAltimeter()
     }
 
     func start() {
@@ -128,9 +151,17 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
                 waitingForGPS = true
             }
         }
+        guard let session = recorder.begin() else {
+            sensorError = "Could not open a CSV for this drive."
+            return
+        }
+        recordSession = session
+        recordedSamples = 0
+        recordingURL = nil
         motion.deviceMotionUpdateInterval = 0.01
         UIApplication.shared.isIdleTimerDisabled = true
         running = true
+        let loggingSession = session
         motion.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] sample, error in
             guard let self else { return }
             if let error {
@@ -142,7 +173,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
             guard let sample else { return }
             self.stateLock.lock()
             let generation = self.generation
-            let output = self.ingest(sample)
+            let output = self.ingest(sample, recordSession: loggingSession)
             self.stateLock.unlock()
             if let box = output.fetch { self.beginFetch(box) }
             guard let update = output.update else { return }
@@ -157,12 +188,23 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         UIApplication.shared.isIdleTimerDisabled = false
         running = false
         waitingForGPS = false
+        let session = recordSession
+        motionQueue.addOperation { [weak self] in
+            guard let self else { return }
+            let finished = self.recorder.finish(session: session)
+            DispatchQueue.main.async {
+                guard let finished, self.recordSession == session, !self.running else { return }
+                self.recordingURL = finished.url
+                self.recordedSamples = finished.count
+            }
+        }
     }
 
     func shutdown() {
         stop()
         location.stopUpdatingLocation()
         location.stopUpdatingHeading()
+        altimeter.stopRelativeAltitudeUpdates()
     }
 
     func reset() {
@@ -173,6 +215,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     func setUseGPS(_ on: Bool) {
         stateLock.lock()
         gpsWeight = on
+        gpsSpawn = on
         stateLock.unlock()
         useGPS = on
     }
@@ -230,16 +273,22 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         heading = SIMD2(1, 0)
         waitingForGPS = false
         declinationFrozen = false
+        gpsSpawnCount = 0
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let fix = locations.last, fix.horizontalAccuracy >= 0, fix.horizontalAccuracy < 100 else { return }
+        guard let fix = locations.last, fix.horizontalAccuracy >= 0 else { return }
         let applyFix = {
             self.stateLock.lock()
-            self.lastFix = fix
-            if self.haveAnchor { self.rememberGpsLocked(fix) }
-            let box = self.boxIfNeededLocked(lat: fix.coordinate.latitude, lon: fix.coordinate.longitude)
+            self.logFix = fix
+            let usable = fix.horizontalAccuracy < 100
+            if usable {
+                self.lastFix = fix
+                if self.haveAnchor { self.rememberGpsLocked(fix) }
+            }
+            let box = usable ? self.boxIfNeededLocked(lat: fix.coordinate.latitude, lon: fix.coordinate.longitude) : nil
             self.stateLock.unlock()
+            guard usable else { return }
             self.mapCenter = fix.coordinate
             if let box { self.beginFetch(box) }
             guard self.running, self.origin == nil else { return }
@@ -253,10 +302,17 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
-        guard newHeading.trueHeading >= 0 else { return }
-        let angle = declinationAngle(trueHeading: newHeading.trueHeading, magneticHeading: newHeading.magneticHeading)
+        let angle = newHeading.trueHeading >= 0
+            ? declinationAngle(trueHeading: newHeading.trueHeading, magneticHeading: newHeading.magneticHeading)
+            : nil
         let applyHeading = {
             self.stateLock.lock()
+            self.logHeading = newHeading
+            guard let angle else {
+                self.stateLock.unlock()
+                return
+            }
+            self.haveDeclination = true
             guard !self.declinationFrozen else {
                 self.stateLock.unlock()
                 return
@@ -341,7 +397,8 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         var fetch: GeoBox? = nil
     }
 
-    private func ingest(_ sample: CMDeviceMotion) -> IngestOutput {
+    private func ingest(_ sample: CMDeviceMotion, recordSession: Int) -> IngestOutput {
+        capture(sample, recordSession: recordSession)
         rememberMagYaw(sample)
         let g = 9.80655
         let phoneGyro = SIMD3(sample.rotationRate.x, sample.rotationRate.y, sample.rotationRate.z)
@@ -391,6 +448,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         var roadPoint: SIMD2<Double>?
         var roadNote: String?
         var clearRoadNote = false
+        var gpsSpawned = false
         var justCreated = false
         if haveAnchor, alignReady, pf == nil, let graph {
             initClock += dt
@@ -416,11 +474,13 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
                 let vx = pfDisp.x / pfClock
                 let vy = pfDisp.y / pfClock
                 let fix = heldGpsLocked()
-                roadPoint = filterPF.step(
+                let stepped = filterPF.step(
                     graph: graph, vx: vx, vy: vy, dt: 0.1,
                     gps: fix?.xy, accuracy: fix?.accuracy ?? .nan, arrival: fix?.stamp,
-                    useGPS: gpsWeight, magYaw: magYaw, useMag: magWeight
+                    useGPS: gpsWeight, gpsSpawn: gpsSpawn, magYaw: magYaw, useMag: magWeight
                 )
+                roadPoint = stepped.position
+                if stepped.gpsSpawned { gpsSpawned = true }
                 travelHeading = atan2(vy, vx)
                 travelSpeed = hypot(vx, vy)
                 pfClock -= 0.1
@@ -435,7 +495,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         let here = pf?.position ?? truePlanar(iekf.p.x, iekf.p.y)
         let fetch = planarBoxLocked(east: here.x, north: here.y)
         let uiTick = sampleCount % 5 == 0
-        guard uiTick || roadPoint != nil || roadNote != nil || clearRoadNote else {
+        guard uiTick || roadPoint != nil || roadNote != nil || clearRoadNote || gpsSpawned else {
             return IngestOutput(fetch: fetch)
         }
         return IngestOutput(update: TrackUpdate(
@@ -447,7 +507,8 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
             heading: SIMD2(iekf.Rot[0, 0], iekf.Rot[1, 0]),
             roadPoint: roadPoint,
             roadNote: roadNote,
-            clearRoadNote: clearRoadNote
+            clearRoadNote: clearRoadNote,
+            gpsSpawned: gpsSpawned
         ), fetch: fetch)
     }
 
@@ -475,6 +536,54 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         altitude = update.altitude
         stationary = update.stationary
         heading = update.heading
+        if update.gpsSpawned { gpsSpawnCount += 1 }
+    }
+
+    private func capture(_ sample: CMDeviceMotion, recordSession: Int) {
+        let quaternion = sample.attitude.quaternion
+        let field = sample.magneticField
+        let gps = logFix
+        let heading = logHeading
+        recorder.append(DriveSample(
+            timestamp: sample.timestamp,
+            userAcceleration: SIMD3(sample.userAcceleration.x, sample.userAcceleration.y, sample.userAcceleration.z),
+            gravity: SIMD3(sample.gravity.x, sample.gravity.y, sample.gravity.z),
+            rotationRate: SIMD3(sample.rotationRate.x, sample.rotationRate.y, sample.rotationRate.z),
+            yaw: sample.attitude.yaw,
+            pitch: sample.attitude.pitch,
+            roll: sample.attitude.roll,
+            quaternion: Quat(x: quaternion.x, y: quaternion.y, z: quaternion.z, w: quaternion.w),
+            magneticFrame: northUp,
+            declination: declination,
+            declinationKnown: haveDeclination,
+            headingMag: heading?.magneticHeading,
+            headingTrue: heading?.trueHeading,
+            headingAccuracy: heading?.headingAccuracy,
+            calibratedMag: SIMD3(field.field.x, field.field.y, field.field.z),
+            calibratedMagAccuracy: Int(field.accuracy.rawValue),
+            uncalibratedMag: nil,
+            uncalibratedMagTimestamp: nil,
+            latitude: gps?.coordinate.latitude,
+            longitude: gps?.coordinate.longitude,
+            gpsAccuracy: gps?.horizontalAccuracy,
+            gpsSpeed: gps?.speed,
+            gpsCourse: gps?.course,
+            pressureKPa: pressureKPa,
+            altitude: baroAltitude
+        ), session: recordSession)
+    }
+
+    private func startAltimeter() {
+        guard CMAltimeter.isRelativeAltitudeAvailable() else { return }
+        altimeter.startRelativeAltitudeUpdates(to: altimeterQueue) { [weak self] data, _ in
+            guard let self, let data else { return }
+            let pressure = data.pressure.doubleValue
+            let altitude = data.relativeAltitude.doubleValue
+            self.stateLock.lock()
+            self.pressureKPa = pressure
+            self.baroAltitude = altitude
+            self.stateLock.unlock()
+        }
     }
 
     private func appendRoad(trueEast: Double, trueNorth: Double) {

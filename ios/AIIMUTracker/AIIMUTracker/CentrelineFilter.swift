@@ -5,6 +5,9 @@ import simd
 // Continuous per-second noise and a speed-scale state. GPS weighting is
 // optional and matches --gps: after each minute, the first new fix, or
 // the held fix after 2 s with its radius widened by speed times age.
+// GPS spawn matches --gps_spawn: same weight, and when the accuracy circle
+// holds no particle but does hold a centreline, the lowest-weight 5% are
+// replaced by new particles on that centreline.
 // The magnetometer weight is also optional and matches --mag-road-weight
 // and --mag-bias-weight at 0.1.
 
@@ -38,28 +41,32 @@ final class CentrelineFilter {
         self.rng = rng
         self.particles = particles
         let estimate = Self.estimate(particles, last: SIMD2(particles[0].x, particles[0].y))
-        lastXY = estimate
-        position = estimate
+        lastXY = estimate.point
+        position = estimate.point
     }
 
-    func step(graph: RoadGraph, vx: Double, vy: Double, dt: Double, gps: SIMD2<Double>?, accuracy: Double, arrival: Date?, useGPS: Bool, magYaw: Double, useMag: Bool) -> SIMD2<Double> {
+    func step(graph: RoadGraph, vx: Double, vy: Double, dt: Double, gps: SIMD2<Double>?, accuracy: Double, arrival: Date?, useGPS: Bool, gpsSpawn: Bool, magYaw: Double, useMag: Bool) -> (position: SIMD2<Double>, gpsSpawned: Bool) {
         let scale = 0.1 * sqrt(dt / 0.01)
         let yaw = useMag && magYaw.isFinite ? magYaw : nil
         for index in particles.indices {
             propagate(&particles[index], graph: graph, vx: vx, vy: vy, dt: dt, scale: scale, magYaw: yaw)
         }
         time += dt
+        var gpsSpawned = false
         if useGPS {
             let arrived = arrival?.timeIntervalSince(wallOrigin)
             if let update = gpsUpdate(t: time, xy: gps, accuracy: accuracy, arrival: arrived, speed: hypot(vx, vy)) {
+                if gpsSpawn {
+                    gpsSpawned = spawnGPS(graph: graph, gps: update.xy, radius: update.radius, vx: vx, vy: vy)
+                }
                 applyGPS(update.xy, radius: update.radius)
             }
         }
         let estimate = Self.estimate(particles, last: lastXY)
-        lastXY = estimate
-        position = estimate
+        lastXY = estimate.point
+        position = estimate.point
         resample(graph: graph)
-        return estimate
+        return (estimate.point, gpsSpawned)
     }
 
     func reattach(graph: RoadGraph, heading: Double, speed: Double) {
@@ -84,8 +91,8 @@ final class CentrelineFilter {
             place(&particles[index], on: graph)
         }
         let estimate = Self.estimate(particles, last: lastXY)
-        lastXY = estimate
-        position = estimate
+        lastXY = estimate.point
+        position = estimate.point
     }
 
     private func propagate(_ part: inout RoadParticle, graph: RoadGraph, vx: Double, vy: Double, dt: Double, scale: Double, magYaw: Double?) {
@@ -209,7 +216,69 @@ final class CentrelineFilter {
         }
     }
 
-    private static func estimate(_ particles: [RoadParticle], last: SIMD2<Double>) -> SIMD2<Double> {
+    // src/pf/centreline_pf.py spawn_gps_particles. Scale and biases match the
+    // initial cloud: position 1.5 m, yaw 0.50 rad, heading rate 0.012 rad/s.
+    private func spawnGPS(graph: RoadGraph, gps: SIMD2<Double>, radius: Double, vx: Double, vy: Double) -> Bool {
+        if particles.isEmpty || !radius.isFinite || radius <= 0 { return false }
+        for part in particles where hypot(part.x - gps.x, part.y - gps.y) <= radius {
+            return false
+        }
+        let hits = graph.hits(x: gps.x, y: gps.y, radius: radius)
+        if hits.isEmpty { return false }
+        let nSpawn = min(particles.count, max(1, Int((0.05 * Double(particles.count)).rounded())))
+        let order = particles.indices.sorted { particles[$0].logW < particles[$1].logW }
+        var bestLog = -Double.infinity
+        for part in particles where part.logW > bestLog { bestLog = part.logW }
+        let scale = min(max(Self.estimate(particles, last: lastXY).velScale, 0.5), 2)
+        let logps = hits.map { hit -> Double in
+            let z = hit.distance / radius
+            return -0.5 * z * z
+        }
+        let speed = hypot(vx, vy)
+        let moving = speed >= 1
+        let heading = moving ? atan2(vy, vx) : 0.0
+        var spawned = 0
+        for index in order.prefix(nSpawn) {
+            let hit = hits[rng.pick(logps: logps)]
+            let length = graph.length(hit.edge)
+            let along = min(max(hit.s + rng.normal(1.5), 0), length)
+            var part = RoadParticle(
+                edge: hit.edge,
+                s: along,
+                direction: spawnDirection(graph: graph, edge: hit.edge, s: along, heading: heading, moving: moving),
+                headingBias: rng.normal(0.50),
+                headingRate: rng.normal(0.012),
+                velScale: scale
+            )
+            part.logW = bestLog
+            place(&part, on: graph)
+            if hypot(part.x - gps.x, part.y - gps.y) > radius {
+                part.s = min(max(hit.s, 0), length)
+                part.direction = spawnDirection(graph: graph, edge: hit.edge, s: part.s, heading: heading, moving: moving)
+                place(&part, on: graph)
+            }
+            if hypot(part.x - gps.x, part.y - gps.y) > radius { continue }
+            particles[index] = part
+            spawned += 1
+        }
+        return spawned > 0
+    }
+
+    private func spawnDirection(graph: RoadGraph, edge: Int, s: Double, heading: Double, moving: Bool) -> Int {
+        if !moving { return rng.uniform() < 0.5 ? 1 : -1 }
+        let pose = graph.pose(edge: edge, s: s)
+        let forward = abs(wrapAngle(heading - atan2(pose.ty, pose.tx)))
+        let backward = abs(wrapAngle(heading - atan2(-pose.ty, -pose.tx)))
+        return forward <= backward ? 1 : -1
+    }
+
+    private struct RoadEstimate {
+        var point: SIMD2<Double>
+        var velScale: Double
+        var mass: Double
+    }
+
+    private static func estimate(_ particles: [RoadParticle], last: SIMD2<Double>) -> RoadEstimate {
         let weight = normalized(particles.map(\.logW))
         var best = 0
         for index in weight.indices where weight[index] > weight[best] {
@@ -218,12 +287,12 @@ final class CentrelineFilter {
         let top = cluster(particles, weight: weight, seedX: particles[best].x, seedY: particles[best].y)
         let previous = cluster(particles, weight: weight, seedX: last.x, seedY: last.y)
         if let previous, let top, previous.mass * 2.5 >= top.mass {
-            return previous.point
+            return previous
         }
-        return top?.point ?? SIMD2(particles[best].x, particles[best].y)
+        return top ?? RoadEstimate(point: SIMD2(particles[best].x, particles[best].y), velScale: particles[best].velScale, mass: 0)
     }
 
-    private static func cluster(_ particles: [RoadParticle], weight: [Double], seedX: Double, seedY: Double) -> (point: SIMD2<Double>, mass: Double)? {
+    private static func cluster(_ particles: [RoadParticle], weight: [Double], seedX: Double, seedY: Double) -> RoadEstimate? {
         let radius2 = 2.5 * 2.5
         var mass = 0.0
         var inside: [Int] = []
@@ -236,14 +305,16 @@ final class CentrelineFilter {
             }
         }
         if inside.isEmpty || mass <= 0 { return nil }
+        var bestInside = inside[0]
         var x = 0.0
         var y = 0.0
         for index in inside {
+            if weight[index] > weight[bestInside] { bestInside = index }
             let share = weight[index] / mass
             x += share * particles[index].x
             y += share * particles[index].y
         }
-        return (SIMD2(x, y), mass)
+        return RoadEstimate(point: SIMD2(x, y), velScale: particles[bestInside].velScale, mass: mass)
     }
 
     private func resample(graph: RoadGraph) {

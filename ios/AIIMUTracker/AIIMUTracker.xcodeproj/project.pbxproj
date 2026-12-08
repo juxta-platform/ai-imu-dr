@@ -13,6 +13,7 @@
 		A10000000000000000000018 /* MotionTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* MotionTracker.swift */; };
 		A10000000000000000000025 /* CentrelineFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* CentrelineFilter.swift */; };
 		A10000000000000000000026 /* RoadNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* RoadNetwork.swift */; };
+		A10000000000000000000027 /* RecordingLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000028 /* RecordingLog.swift */; };
 		A10000000000000000000019 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -24,6 +25,7 @@
 		A10000000000000000000013 /* MotionTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionTracker.swift; sourceTree = "<group>"; };
 		A10000000000000000000023 /* CentrelineFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CentrelineFilter.swift; sourceTree = "<group>"; };
 		A10000000000000000000024 /* RoadNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoadNetwork.swift; sourceTree = "<group>"; };
+		A10000000000000000000028 /* RecordingLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingLog.swift; sourceTree = "<group>"; };
 		A10000000000000000000014 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000022 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -48,6 +50,7 @@
 				A10000000000000000000013 /* MotionTracker.swift */,
 				A10000000000000000000023 /* CentrelineFilter.swift */,
 				A10000000000000000000024 /* RoadNetwork.swift */,
+				A10000000000000000000028 /* RecordingLog.swift */,
 				A10000000000000000000014 /* Assets.xcassets */,
 				A10000000000000000000022 /* Info.plist */,
 			);
@@ -145,6 +148,7 @@
 				A10000000000000000000018 /* MotionTracker.swift in Sources */,
 				A10000000000000000000025 /* CentrelineFilter.swift in Sources */,
 				A10000000000000000000026 /* RoadNetwork.swift in Sources */,
+				A10000000000000000000027 /* RecordingLog.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

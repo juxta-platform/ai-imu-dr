@@ -125,6 +125,11 @@ struct ContentView: View {
                 get: { tracker.useGPS },
                 set: { tracker.setUseGPS($0) }
             ))
+            if tracker.useGPS {
+                Text(gpsDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Toggle("Magnetometer", isOn: Binding(
                 get: { tracker.useMag },
                 set: { tracker.setUseMag($0) }
@@ -132,20 +137,54 @@ struct ContentView: View {
         }
     }
 
+    private var gpsDetail: String {
+        if tracker.gpsSpawnCount > 0 {
+            return "GPS weight, once a minute. If the accuracy circle is empty, new particles go on the centreline inside it. Spawned \(tracker.gpsSpawnCount) times."
+        }
+        return "GPS weight, once a minute. If the accuracy circle is empty, new particles go on the centreline inside it."
+    }
+
     private var controls: some View {
-        HStack(spacing: 12) {
-            if tracker.running {
-                Button("Stop") { tracker.stop() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-            } else {
-                Button("Start") { tracker.start() }
-                    .buttonStyle(.borderedProminent)
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                if tracker.running {
+                    Button("Stop") { tracker.stop() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                } else {
+                    Button("Start") { tracker.start() }
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Reset") { tracker.reset() }
+                    .buttonStyle(.bordered)
             }
-            Button("Reset") { tracker.reset() }
-                .buttonStyle(.bordered)
+            recording
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var recording: some View {
+        if tracker.running {
+            Text("Recording \(sampleCountText)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if let url = tracker.recordingURL, tracker.recordedSamples > 0 {
+            ShareLink(item: url, preview: SharePreview(url.lastPathComponent)) {
+                Label("Share CSV", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.bordered)
+            Text(url.lastPathComponent)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var sampleCountText: String {
+        let count = tracker.recordedSamples
+        if count == 1 { return "1 sample" }
+        return "\(count.formatted()) samples"
     }
 }
 
