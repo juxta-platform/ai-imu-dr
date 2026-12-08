@@ -84,6 +84,7 @@ def parse_cli():
     pf.add_argument('--mag-bias-weight', type=float, default=None)
     pf.add_argument('--start-align', action='store_true', help='Rotate the Kalman velocity by the GPS start-alignment angle.')
     pf.add_argument('--gps', action='store_true', help='After every 60 s boundary, weight particles by the first new GPS fix: the same weight inside its gps_accuracy circle, lower outside. With no new fix within 2 s, the held fix is used with its radius widened by speed x age. Particles are not moved. Off by default.')
+    pf.add_argument('--gps_spawn', action='store_true', help='Centreline GPS weight, as --gps. When the accuracy circle contains no particle but does contain a centreline, replace the lowest-weight 5%% with new particles on that centreline. Needs --centreline.')
     return parser.parse_args()
 
 
@@ -105,7 +106,7 @@ def load_recording(cli):
     if 'lla0' not in loaded:
         raise SystemExit('Recording pickle has no lla0; the map start fix needs it.')
     gps = None
-    if cli.gps:
+    if cli.gps or cli.gps_spawn:
         source = loaded
         if 'gps_accuracy' not in loaded or 'gps_age' not in loaded:
             from iphone_dataset import csv_to_mondict
@@ -201,6 +202,8 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps):
         mode = 'slide'
     params = pf_vec.make_params(mode, num_particles=cli.num_particles, seed=cli.seed, use_scale=cli.scale)
     step = dict(rate_hz=cli.rate_hz, continuous_noise=not cli.no_continuous_noise)
+    if cli.gps_spawn and mode != 'centreline':
+        raise SystemExit('--gps_spawn needs --centreline')
     if mode == 'centreline':
         if cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
             mag = dict(road_weight=0.1 if cli.mag_road_weight is None else cli.mag_road_weight,
@@ -211,7 +214,7 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps):
         out = run_centreline(
             t, prep['v_map'], prep['init_xy'], RoadGraph(cli.centreline), params,
             turn={} if cli.turn_jump else None, mag=mag, mag_yaw=mag_yaw, observe=observe,
-            **dict(step, **gps_args))
+            gps_spawn=cli.gps_spawn, **dict(step, **gps_args))
     else:
         if cli.scale or cli.turn_jump or cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
             raise SystemExit('--scale, --turn-jump, and --mag-*-weight need --centreline')
@@ -254,7 +257,9 @@ def _result_tag(name, mode, cli, rot_deg):
         tag += '_mag'
     if rot_deg is not None:
         tag += '_aligned'
-    if cli.gps:
+    if cli.gps_spawn:
+        tag += '_gps_spawn'
+    elif cli.gps:
         tag += '_gps'
     return tag
 
@@ -285,9 +290,11 @@ def main():
         switches.append('phone roll and pitch measurement')
     if switches:
         print('Kalman switches: {}'.format(', '.join(switches)))
-    if cli.gps:
+    if cli.gps or cli.gps_spawn:
         print('GPS weight update every {:.0f} s on the first new fix, flat inside gps_accuracy, Gaussian outside; '
               'held fix with radius + speed x age after {:.0f} s'.format(pf_vec.GPS_INTERVAL_S, pf_vec.GPS_FRESH_WAIT_S))
+    if cli.gps_spawn:
+        print('GPS spawn: when the accuracy circle is empty, place new particles on the centreline inside it')
     v, p = run_kalman(cli, t, u, v_gt, p_gt, ang_gt)
     rot_deg = None
     if cli.start_align:
@@ -321,13 +328,16 @@ def main():
                   zaru_std=None if cli.no_zaru else cli.zaru_std, runtime_s=out['runtime_s'])
     if rot_deg is not None:
         result['start_rot_deg'] = rot_deg
-    if cli.gps:
+    if cli.gps or cli.gps_spawn:
         result['gps_interval_s'] = pf_vec.GPS_INTERVAL_S
         result['gps_radius'] = 'gps_accuracy'
         result['gps_fresh_wait_s'] = pf_vec.GPS_FRESH_WAIT_S
         result['n_gps'] = int(out['n_gps'])
         result['n_gps_held'] = int(out['n_gps_held'])
         print('GPS updates: {} ({} with a held fix)'.format(out['n_gps'], out['n_gps_held']))
+    if cli.gps_spawn:
+        result['n_gps_spawn'] = int(out['n_gps_spawn'])
+        print('GPS spawns: {}'.format(out['n_gps_spawn']))
     with open(os.path.join(out_dir, tag + '.json'), 'w') as handle:
         json.dump(result, handle, indent=1)
     print('Wrote {}'.format(os.path.join(out_dir, tag + '.json')))

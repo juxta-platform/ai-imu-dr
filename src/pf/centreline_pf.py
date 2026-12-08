@@ -540,24 +540,93 @@ def maybe_resample_road(particles, rng, graph, params):
     return children
 
 
+GPS_SPAWN_FRAC = 0.05
+GPS_SPAWN_MOVE_MPS = 1.0
+
+
+def _spawn_direction(graph, edge, s, heading, moving, rng):
+    """Travel direction along an edge. Both ways when the car is stopped."""
+    if not moving:
+        return 1 if rng.random() < 0.5 else -1
+    _x, _y, tx, ty = graph.pose(edge, s)
+    forward = abs(_wrap(heading - math.atan2(ty, tx)))
+    backward = abs(_wrap(heading - math.atan2(-ty, -tx)))
+    return 1 if forward <= backward else -1
+
+
+def spawn_gps_particles(particles, graph, gps_xy, radius_m, vx, vy, params, rng, last_xy):
+    """Replace the lowest-weight particles when the accuracy circle holds none.
+
+    New particles sit on a centreline inside the circle. Their heading bias is drawn
+    fresh, their speed scale is copied from the current estimate, and their log weight
+    matches the best particle so the GPS weight can keep them. Returns 0 when a
+    particle is already inside, or when the circle contains no centreline.
+    """
+    radius_m = float(radius_m)
+    if not particles or not math.isfinite(radius_m) or radius_m <= 0.0:
+        return 0
+    gx, gy = float(gps_xy[0]), float(gps_xy[1])
+    for part in particles:
+        if math.hypot(part.x - gx, part.y - gy) <= radius_m:
+            return 0
+    hits = graph.nearest(gx, gy, radius_m)
+    if not hits:
+        return 0
+    n_spawn = min(len(particles), max(1, int(round(GPS_SPAWN_FRAC * len(particles)))))
+    order = sorted(range(len(particles)), key=lambda i: particles[i].log_w)
+    best_log = max(part.log_w for part in particles)
+    scale = float(estimate_road(particles, last_xy, params)['vel_scale'])
+    if params.use_scale:
+        scale = min(max(scale, params.scale_bounds[0]), params.scale_bounds[1])
+    dist = np.array([hit[2] for hit in hits], dtype=np.float64)
+    pick_w = np.exp(-0.5 * (dist / radius_m) ** 2)
+    pick_w /= pick_w.sum()
+    speed = math.hypot(float(vx), float(vy))
+    moving = speed >= GPS_SPAWN_MOVE_MPS
+    heading = math.atan2(float(vy), float(vx)) if moving else 0.0
+    spawned = 0
+    for i in order[:n_spawn]:
+        edge, s, _dist = hits[int(rng.choice(len(hits), p=pick_w))]
+        s_try = min(max(s + _normal(rng, params.init_pos_sigma_m), 0.0), float(graph.length[edge]))
+        part = RoadParticle(
+            edge, s_try, _spawn_direction(graph, edge, s_try, heading, moving, rng),
+            _normal(rng, params.init_yaw_sigma_rad),
+            _normal(rng, params.init_heading_rate_sigma_radps), scale)
+        part.log_w = best_log
+        part.place(graph)
+        if math.hypot(part.x - gx, part.y - gy) > radius_m:
+            part.s = min(max(float(s), 0.0), float(graph.length[edge]))
+            part.direction = _spawn_direction(graph, edge, part.s, heading, moving, rng)
+            part.place(graph)
+        if math.hypot(part.x - gx, part.y - gy) > radius_m:
+            continue
+        particles[i] = part
+        spawned += 1
+    return spawned
+
+
 def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, mag=None, mag_yaw=math.nan,
-                 gps_xy=None, gps_radius_m=None):
+                 gps_xy=None, gps_radius_m=None, gps_spawn=False):
     for part in particles:
         step_road_particle(part, dt, vx, vy, graph, params, rng, mag, mag_yaw)
     if turn is not None:
         turn.step(particles, vx, vy, dt, rng)
+    n_spawn = 0
+    if gps_xy is not None and gps_spawn:
+        n_spawn = spawn_gps_particles(
+            particles, graph, gps_xy, gps_radius_m, vx, vy, params, rng, last_xy)
     gps_applied = False
     if gps_xy is not None:
         import pf_vec
         gps_applied = pf_vec.weight_gps(particles, gps_xy, gps_radius_m)
     est = estimate_road(particles, last_xy, params)
     particles = maybe_resample_road(particles, rng, graph, params)
-    return particles, est, gps_applied
+    return particles, est, gps_applied, n_spawn
 
 
 def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_noise=False, turn=None,
                    mag=None, mag_yaw=None, observe=None, gps_xy=None, gps_accuracy=None,
-                   gps_age=None, gps_interval_s=None):
+                   gps_age=None, gps_interval_s=None, gps_spawn=False):
     """Run the centreline PF end-to-end.
     ``turn`` / ``mag``: None, or TurnJump / MagAid keyword overrides (a dict, {} for its defaults).
     ``mag_yaw``: magnetometer heading per sample, rad (needed with ``mag``)."""
@@ -600,6 +669,7 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
     gps = pf_vec.make_gps_schedule(t, gps_xy, gps_accuracy, gps_age, gps_interval_s)
     n_gps = 0
     n_gps_held = 0
+    n_gps_spawn = 0
     gps_fixes = []
     for i in range(1, m):
         dt = float(dts[i - 1])
@@ -612,14 +682,16 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
         if gps is not None:
             fix = gps.fix(t[b[i]], b[i], math.hypot(float(vxs[i - 1]), float(vys[i - 1])))
         cloud = particles
-        particles, est, gps_applied = pf_step_road(
+        particles, est, gps_applied, n_spawn = pf_step_road(
             particles, float(vxs[i - 1]), float(vys[i - 1]), dt, graph,
             step_prm, rng, last_xy, turn_jump, mag_aid,
             math.nan if mag_aid is None else float(mag_yaw[b[i]]),
-            gps_xy=None if fix is None else fix[0], gps_radius_m=None if fix is None else fix[1])
+            gps_xy=None if fix is None else fix[0], gps_radius_m=None if fix is None else fix[1],
+            gps_spawn=gps_spawn)
         if gps_applied:
             n_gps += 1
             n_gps_held += 0 if fix[2] else 1
+            n_gps_spawn += 1 if n_spawn else 0
             gps_fixes.append((float(fix[0][0]), float(fix[0][1]), float(fix[1]), bool(fix[2])))
         record(i, est, cloud, particles is not cloud)
         if observe is not None:
@@ -630,6 +702,7 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
     out['runtime_s'] = time.time() - started
     out['n_gps'] = n_gps
     out['n_gps_held'] = n_gps_held
+    out['n_gps_spawn'] = n_gps_spawn
     out['gps_fixes'] = gps_fixes
     if turn_jump is not None:
         out['turn_events'] = np.asarray(turn_jump.events, dtype=np.float64).reshape(-1, 3)
