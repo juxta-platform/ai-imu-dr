@@ -42,10 +42,13 @@ Three options, all OFF by default (legacy model):
     ``wall_penalty_per_s`` is already per second.
 
 ``gps_xy``  map-frame GPS positions, one row per sample of ``t``, with ``gps_accuracy``
-    in metres. Every ``GPS_INTERVAL_S`` (60 s) particles inside that accuracy circle
-    keep their log weight. Particles outside it are down-weighted by a Gaussian in
-    the distance past the circle. Positions are not moved. The start fix is already
-    the initial pose, so the first update is at 60 s.
+    in metres and ``gps_age``, the seconds since that fix arrived. After every
+    ``GPS_INTERVAL_S`` (60 s) boundary the update waits for the first new fix. If none
+    arrives within ``GPS_FRESH_WAIT_S``, the held fix is used with its radius widened by
+    speed times its age. Particles inside the circle keep their log weight. Particles
+    outside it are down-weighted by a Gaussian in the distance past the circle.
+    Positions are not moved. The start fix is already the initial pose, so the first
+    update is at 60 s.
 
 Functions are ordered as they are called in the run loop.
 """
@@ -70,6 +73,7 @@ from scipy.spatial import cKDTree  # noqa: E402
 DT_REF = 0.01  # s, legacy per-sample interval that the PfParams noise values refer to
 BLOCKED_MIN_FRAC = 1e-3  # a particle counts as blocked in the diagnostics above this fraction
 GPS_INTERVAL_S = 60.0
+GPS_FRESH_WAIT_S = 2.0
 
 def _default_maps():
     base = os.environ.get('AI_IMU_MAP_DIR', '')
@@ -442,6 +446,63 @@ def gps_due(t_i, t0, last_minute, interval_s=GPS_INTERVAL_S):
     return minute, True
 
 
+class GpsSchedule(object):
+    """Chooses the PF step and radius for each minute's GPS update.
+
+    After each ``interval_s`` boundary, the update uses the first fix that arrived at or
+    after the boundary, with its own accuracy as the radius. If no new fix arrives
+    within ``wait_s``, the held fix is used and its radius grows by speed × fix age.
+    """
+
+    def __init__(self, t0, gps_xy, gps_accuracy, gps_age, interval_s=GPS_INTERVAL_S,
+                 wait_s=GPS_FRESH_WAIT_S):
+        self.t0 = float(t0)
+        self.xy = gps_xy
+        self.accuracy = gps_accuracy
+        self.age = gps_age
+        self.interval_s = interval_s
+        self.wait_s = wait_s
+        self.minute = 0
+        self.due_t = None
+
+    def fix(self, t_i, k, speed):
+        """(xy, radius_m, fresh) for sample ``k`` at time ``t_i``, or None when not due."""
+        minute, due = gps_due(t_i, self.t0, self.minute, self.interval_s)
+        if due:
+            self.minute = minute
+            self.due_t = self.t0 + minute * self.interval_s
+        if self.due_t is None:
+            return None
+        xy = self.xy[k, :2]
+        age = float(self.age[k])
+        if not np.isfinite(xy).all() or not math.isfinite(age):
+            return None
+        if float(t_i) - age >= self.due_t - 1e-9:
+            radius, fresh = float(self.accuracy[k]), True
+        elif float(t_i) - self.due_t >= self.wait_s:
+            radius, fresh = float(self.accuracy[k]) + float(speed) * age, False
+        else:
+            return None
+        self.due_t = None
+        return xy, radius, fresh
+
+
+def make_gps_schedule(t, gps_xy, gps_accuracy, gps_age, interval_s=GPS_INTERVAL_S):
+    """GpsSchedule for arrays aligned with ``t``, or None when GPS is off."""
+    if gps_xy is None:
+        return None
+    gps_xy = np.asarray(gps_xy, dtype=np.float64)
+    if gps_xy.shape[0] != len(t):
+        raise ValueError('gps_xy length {} != t length {}'.format(gps_xy.shape[0], len(t)))
+    if gps_accuracy is None or gps_age is None:
+        raise ValueError('gps_accuracy and gps_age are required with gps_xy')
+    gps_accuracy = np.asarray(gps_accuracy, dtype=np.float64).reshape(-1)
+    gps_age = np.asarray(gps_age, dtype=np.float64).reshape(-1)
+    if gps_accuracy.shape[0] != len(t) or gps_age.shape[0] != len(t):
+        raise ValueError('gps_accuracy / gps_age length != t length {}'.format(len(t)))
+    return GpsSchedule(t[0], gps_xy, gps_accuracy, gps_age, interval_s)
+
+
 def weight_gps(state_or_particles, gps_xy, radius_m):
     """Flat-top GPS likelihood: constant inside the accuracy circle, Gaussian decay outside.
 
@@ -470,7 +531,7 @@ def weight_gps(state_or_particles, gps_xy, radius_m):
 # ---------------------------------------------------------------------------
 
 def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=False, snapper=None,
-           snap_sigma=8.0, observe=None, gps_xy=None, gps_accuracy=None,
+           snap_sigma=8.0, observe=None, gps_xy=None, gps_accuracy=None, gps_age=None,
            gps_interval_s=GPS_INTERVAL_S):
     """Run the PF over a KF velocity sequence (map frame, 100 Hz).
 
@@ -485,20 +546,13 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     (Gaussian, sigma = ``snap_sigma`` m).
 
     ``gps_xy`` is map-frame GPS aligned with ``t``. ``gps_accuracy`` is the radius, in
-    metres, at each sample. On each ``gps_interval_s`` boundary, particles inside that
-    circle share one GPS weight and particles outside it are down-weighted.
+    metres, and ``gps_age`` the seconds since that fix arrived. After each
+    ``gps_interval_s`` boundary the first new fix is used (see GpsSchedule). Particles
+    inside the circle share one GPS weight and particles outside it are down-weighted.
     """
     started = time.time()
     t = np.asarray(t, dtype=np.float64)
-    if gps_xy is not None:
-        gps_xy = np.asarray(gps_xy, dtype=np.float64)
-        if gps_xy.shape[0] != len(t):
-            raise ValueError('gps_xy length {} != t length {}'.format(gps_xy.shape[0], len(t)))
-        if gps_accuracy is None:
-            raise ValueError('gps_accuracy is required with gps_xy')
-        gps_accuracy = np.asarray(gps_accuracy, dtype=np.float64).reshape(-1)
-        if gps_accuracy.shape[0] != len(t):
-            raise ValueError('gps_accuracy length {} != t length {}'.format(gps_accuracy.shape[0], len(t)))
+    gps = make_gps_schedule(t, gps_xy, gps_accuracy, gps_age, gps_interval_s)
     b = step_schedule(t, rate_hz)
     dts, vxs, vys = step_inputs(t, v_map, b, rate_hz)
     S, rng, center = init_state(pf_map, init_xy, params)
@@ -529,8 +583,9 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     if observe is not None:
         observe(0, S)
     last_xy = est['xy']
-    gps_minute = 0
     n_gps = 0
+    n_gps_held = 0
+    gps_fixes = []
     for i in range(1, m):
         blocked = step_particles(S, float(dts[i - 1]), float(vxs[i - 1]), float(vys[i - 1]),
                                  pf_map, params, rng, continuous_noise)
@@ -539,12 +594,12 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
             S.log_w -= 0.5 * (dist / snap_sigma) ** 2
             S.x = nx
             S.y = ny
-        if gps_xy is not None:
-            gps_minute, due = gps_due(t[b[i]], t[0], gps_minute, gps_interval_s)
-            if due:
-                xy = gps_xy[b[i], :2]
-                if np.isfinite(xy).all() and weight_gps(S, xy, gps_accuracy[b[i]]):
-                    n_gps += 1
+        if gps is not None:
+            fix = gps.fix(t[b[i]], b[i], math.hypot(float(vxs[i - 1]), float(vys[i - 1])))
+            if fix is not None and weight_gps(S, fix[0], fix[1]):
+                n_gps += 1
+                n_gps_held += 0 if fix[2] else 1
+                gps_fixes.append((float(fix[0][0]), float(fix[0][1]), float(fix[1]), bool(fix[2])))
         est, weights = estimate_cloud_vec(S, pf_map, last_xy, params)
         S_est = S
         S, uniq = maybe_resample_vec(S, weights, est['ess'], rng, pf_map, params)
@@ -556,6 +611,8 @@ def run_pf(t, v_map, init_xy, pf_map, params, rate_hz=None, continuous_noise=Fal
     out['step_idx'] = b
     out['runtime_s'] = time.time() - started
     out['n_gps'] = n_gps
+    out['n_gps_held'] = n_gps_held
+    out['gps_fixes'] = gps_fixes
     out['final_state'] = S
     return out
 

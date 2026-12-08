@@ -138,10 +138,15 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
     lat_f, lon_f, alt_f = lat.copy(), lon.copy(), alt.copy()
     acc = d['gps_accuracy']
     acc_f = np.empty(len(lat), dtype=np.float64)
+    # Seconds since the held GPS position last changed (a new fix)
+    age_f = np.empty(len(lat), dtype=np.float64)
     last_lat, last_lon, last_alt = lat[i0], lon[i0], alt[i0]
     last_acc = acc[i0] if np.isfinite(acc[i0]) and acc[i0] > 0.0 else np.nan
+    last_fix_t = t[i0]
     for i in range(len(lat_f)):
         if np.isfinite(lat_f[i]) and abs(lat_f[i]) > 1e-6 and np.isfinite(lon_f[i]):
+            if i == i0 or lat_f[i] != last_lat or lon_f[i] != last_lon:
+                last_fix_t = t[i]
             last_lat, last_lon = lat_f[i], lon_f[i]
             if np.isfinite(alt_f[i]):
                 last_alt = alt_f[i]
@@ -149,6 +154,7 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
                 last_acc = acc[i]
         lat_f[i], lon_f[i], alt_f[i] = last_lat, last_lon, last_alt
         acc_f[i] = last_acc
+        age_f[i] = t[i] - last_fix_t
 
     ned = lla2ned(lat_f, lon_f, alt_f, lat0, lon0, alt0,
                   latlon_unit='deg', alt_unit='m', model='wgs84')
@@ -228,6 +234,7 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
         v_gt = v_gt[i0:i_end]
         ang_gt = ang_gt[i0:i_end]
         acc_f = acc_f[i0:i_end]
+        age_f = age_f[i0:i_end]
 
     dt = np.diff(t)
     cprint(
@@ -248,6 +255,7 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
         't0': float(t0),
         'lla0': lla0,
         'gps_accuracy': torch.from_numpy(np.ascontiguousarray(acc_f)).float(),
+        'gps_age': torch.from_numpy(np.ascontiguousarray(age_f)).float(),
         'estimate_mount': bool(estimate_mount) and mount_rpy_deg is None,
         'mount_rpy_deg': list(mount_rpy_deg) if mount_rpy_deg is not None else None,
     }

@@ -60,7 +60,7 @@ def parse_cli():
              'and flips the grid vertically, matching the RoNIN floorplan loader.')
     parser.add_argument(
         '--centreline', default=None,
-        help='Centreline graph JSON from make_centreline.py. Particles then move '
+        help='Centreline graph JSON from maps/make_centreline.py. Particles then move '
              'on the road graph. The occupancy npy is still the background.')
     parser.add_argument('--res', type=float, default=None, help='Cell size in metres.')
     parser.add_argument('--origin-x', type=float, default=0.0)
@@ -213,7 +213,7 @@ def rotate_velocity_to_map(v_iekf, yaw_offset_rad):
     return v_map
 
 
-def plot_pf(path, occ, p_pf, p_kf, p_gt, particles_xy, particles_log_w, title):
+def plot_pf(path, occ, p_pf, p_kf, p_gt, particles_xy, particles_log_w, title, gps_fixes=None):
     fig, ax = plt.subplots(figsize=(8, 8))
     ax.imshow(
         occ.occupied.astype(float).T, origin='lower', cmap='gray_r',
@@ -249,6 +249,15 @@ def plot_pf(path, occ, p_pf, p_kf, p_gt, particles_xy, particles_log_w, title):
     ax.set_xlabel('x (m)')
     ax.set_ylabel('y (m)')
     ax.set_title(title)
+    if gps_fixes:
+        for k, (gx, gy, gr, fresh) in enumerate(gps_fixes):
+            color = 'lime' if fresh else 'orange'
+            style = '-' if fresh else '--'
+            circle = plt.Circle((gx, gy), gr, fill=False, edgecolor=color,
+                                linewidth=1.0, linestyle=style, zorder=5)
+            ax.add_patch(circle)
+            ax.plot(gx, gy, '+', color=color, markersize=5, markeredgewidth=0.8, zorder=5,
+                    label='gps fix' if k == 0 else None)
     ax.legend(loc='best')
     fig.tight_layout()
     fig.savefig(path, dpi=120)

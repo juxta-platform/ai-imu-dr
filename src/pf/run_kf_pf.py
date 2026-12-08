@@ -83,7 +83,7 @@ def parse_cli():
     pf.add_argument('--mag-road-weight', type=float, default=None)
     pf.add_argument('--mag-bias-weight', type=float, default=None)
     pf.add_argument('--start-align', action='store_true', help='Rotate the Kalman velocity by the GPS start-alignment angle.')
-    pf.add_argument('--gps', action='store_true', help='Every 60 s, give the same GPS weight to every particle inside the gps_accuracy circle. Particles are not moved. Off by default.')
+    pf.add_argument('--gps', action='store_true', help='After every 60 s boundary, weight particles by the first new GPS fix: the same weight inside its gps_accuracy circle, lower outside. With no new fix within 2 s, the held fix is used with its radius widened by speed x age. Particles are not moved. Off by default.')
     return parser.parse_args()
 
 
@@ -104,19 +104,20 @@ def load_recording(cli):
     loaded = PhoneDataset.load(args.path_data_save, name)
     if 'lla0' not in loaded:
         raise SystemExit('Recording pickle has no lla0; the map start fix needs it.')
-    gps_accuracy = None
+    gps = None
     if cli.gps:
-        if 'gps_accuracy' in loaded:
-            gps_accuracy = np.asarray(loaded['gps_accuracy'], dtype=np.float64).reshape(-1)
-        else:
+        source = loaded
+        if 'gps_accuracy' not in loaded or 'gps_age' not in loaded:
             from iphone_dataset import csv_to_mondict
-            fresh = csv_to_mondict(
+            source = csv_to_mondict(
                 csv_path, name, estimate_mount=args.estimate_mount,
                 mount_rpy_deg=getattr(args, 'mount_rpy_deg', None))
-            gps_accuracy = np.asarray(fresh['gps_accuracy'], dtype=np.float64).reshape(-1)
-        if len(gps_accuracy) != len(t):
-            raise SystemExit('gps_accuracy length {} != trajectory {}'.format(len(gps_accuracy), len(t)))
-    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps_accuracy
+        gps = {key: np.asarray(source[key], dtype=np.float64).reshape(-1)
+               for key in ('gps_accuracy', 'gps_age')}
+        for key, values in gps.items():
+            if len(values) != len(t):
+                raise SystemExit('{} length {} != trajectory {}'.format(key, len(values), len(t)))
+    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps
 
 
 def run_kalman(cli, t, u, v_gt, p_gt, ang_gt):
@@ -183,8 +184,10 @@ def _frame_observer(t_step):
     return frames, observe
 
 
-def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps_accuracy):
+def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps):
     prep = pf_vec.prepare_input(v, p_gt, lla0, meta)
+    gps_args = {} if gps is None else dict(
+        gps_xy=prep['p_gt_map'], gps_accuracy=gps['gps_accuracy'], gps_age=gps['gps_age'])
     frames, observe = _frame_observer(np.asarray(t, dtype=np.float64)[pf_vec.step_schedule(t, cli.rate_hz)])
     if cli.centreline:
         mode = 'centreline'
@@ -208,8 +211,7 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps_accuracy):
         out = run_centreline(
             t, prep['v_map'], prep['init_xy'], RoadGraph(cli.centreline), params,
             turn={} if cli.turn_jump else None, mag=mag, mag_yaw=mag_yaw, observe=observe,
-            gps_xy=None if not cli.gps else prep['p_gt_map'],
-            gps_accuracy=None if not cli.gps else gps_accuracy, **step)
+            **dict(step, **gps_args))
     else:
         if cli.scale or cli.turn_jump or cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
             raise SystemExit('--scale, --turn-jump, and --mag-*-weight need --centreline')
@@ -225,8 +227,7 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps_accuracy):
         out = pf_vec.run_pf(
             t, prep['v_map'], prep['init_xy'], pf_map, params,
             snapper=snapper, snap_sigma=cli.snap_sigma, observe=observe,
-            gps_xy=None if not cli.gps else prep['p_gt_map'],
-            gps_accuracy=None if not cli.gps else gps_accuracy, **step)
+            **dict(step, **gps_args))
     return mode, prep, out, frames
 
 
@@ -260,7 +261,7 @@ def _result_tag(name, mode, cli, rot_deg):
 
 def main():
     cli = parse_cli()
-    name, t, ang_gt, p_gt, v_gt, u, lla0, gps_accuracy = load_recording(cli)
+    name, t, ang_gt, p_gt, v_gt, u, lla0, gps = load_recording(cli)
     meta = load_map_metadata(cli.map)
     if meta is None or 'utm_epsg' not in meta:
         raise SystemExit('Map metadata with utm_epsg is required next to the occupancy npy.')
@@ -285,12 +286,13 @@ def main():
     if switches:
         print('Kalman switches: {}'.format(', '.join(switches)))
     if cli.gps:
-        print('GPS weight update every {:.0f} s, flat inside gps_accuracy, Gaussian outside'.format(pf_vec.GPS_INTERVAL_S))
+        print('GPS weight update every {:.0f} s on the first new fix, flat inside gps_accuracy, Gaussian outside; '
+              'held fix with radius + speed x age after {:.0f} s'.format(pf_vec.GPS_INTERVAL_S, pf_vec.GPS_FRESH_WAIT_S))
     v, p = run_kalman(cli, t, u, v_gt, p_gt, ang_gt)
     rot_deg = None
     if cli.start_align:
         v, rot_deg = rotate_start(v, p, p_gt, v_gt)
-    mode, prep, out, frames = run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps_accuracy)
+    mode, prep, out, frames = run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps)
     p_enu = pf_vec.to_full_rate(t, out['t_step'], pf_vec.map_to_enu(out['p_map'], prep['init_xy'], prep['yaw']))
     p_kf = np.asarray(p, dtype=np.float64)
     if rot_deg is not None:
@@ -322,8 +324,10 @@ def main():
     if cli.gps:
         result['gps_interval_s'] = pf_vec.GPS_INTERVAL_S
         result['gps_radius'] = 'gps_accuracy'
+        result['gps_fresh_wait_s'] = pf_vec.GPS_FRESH_WAIT_S
         result['n_gps'] = int(out['n_gps'])
-        print('GPS updates: {}'.format(out['n_gps']))
+        result['n_gps_held'] = int(out['n_gps_held'])
+        print('GPS updates: {} ({} with a held fix)'.format(out['n_gps'], out['n_gps_held']))
     with open(os.path.join(out_dir, tag + '.json'), 'w') as handle:
         json.dump(result, handle, indent=1)
     print('Wrote {}'.format(os.path.join(out_dir, tag + '.json')))
@@ -336,7 +340,8 @@ def main():
     particles_xy = np.array([[row[0], row[1]] for row in last], dtype=np.float64)
     particles_log_w = np.array([row[5] for row in last], dtype=np.float64)
     png = os.path.join(out_dir, tag + '.png')
-    plot_pf(png, occ, out['p_map'], p_kf, prep['p_gt_map'][b], particles_xy, particles_log_w, title)
+    plot_pf(png, occ, out['p_map'], p_kf, prep['p_gt_map'][b], particles_xy, particles_log_w, title,
+            gps_fixes=out.get('gps_fixes', []))
     print('Wrote {}'.format(png))
     html = os.path.join(out_dir, tag + '_particles.html')
     save_particle_html(
