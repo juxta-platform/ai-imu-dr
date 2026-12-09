@@ -1,13 +1,9 @@
-"""Real-time (streaming) KF + centreline PF on a saved CSV.
+"""Real-time KF + centreline PF on a saved CSV.
 
-Processes one IMU sample at a time, exactly as the iOS app does:
-  - KF at ~100 Hz: propagate + update each sample, online ZUPT detector.
-  - PF at  ~10 Hz: every 0.1 s of accumulated KF velocity, one centreline step.
-
-The final trajectory and metrics match the batch pipeline closely but not
-exactly, because ZUPT detection is causal (ring buffer, not a look-ahead
-rolling window) and the PF step boundaries fall on a wall-clock 0.1 s grid
-rather than on sub-sampled IMU indices.
+One loop. At each IMU sample the script sees only that sample's gyro and
+specific force, runs one Kalman step, and keeps the velocity. On the first
+sample at or after each 0.1 s mark it takes one centreline step, using the
+real time since the previous step. Nothing in the loop reads a later sample.
 
 Usage (from src/):
     python pf/run_kf_pf_realtime.py data/our_data/recording.csv \\
@@ -103,7 +99,7 @@ class ZUPTWindow:
 class StreamingIEKF:
     """One-sample-at-a-time IEKF, same maths as NUMPYIEKF."""
 
-    def __init__(self, ang0, u0, cov_lat=0.1, cov_up=1.0, zaru_std=0.03, zupt_window_s=2.0):
+    def __init__(self, ang0, cov_lat=0.1, cov_up=1.0, zaru_std=0.03, zupt_window_s=2.0):
         self._iekf = NUMPYIEKF()
         self._iekf.filter_parameters = KITTIParameters()
         self._iekf.set_param_attr()
@@ -120,12 +116,6 @@ class StreamingIEKF:
         self._step = 0
         cap = max(1, int(round(zupt_window_s / 0.01)))
         self._zupt = ZUPTWindow(capacity=cap)
-        # Pre-fill the ring buffer with the first IMU sample so the detector
-        # can report stationary from sample 0, matching the batch detector's
-        # edge-padding behaviour.
-        gyro_norm0 = float(np.linalg.norm(u0[:3]))
-        for _ in range(cap):
-            self._zupt.push(gyro_norm0, u0[3:6])
 
     def step(self, u, dt):
         """Propagate + update one IMU sample. Returns (v, p, stationary)."""
@@ -163,11 +153,108 @@ def parse_cli():
     parser.add_argument('--num-particles', type=int, default=1000)
     parser.add_argument('--out', default=None)
     parser.add_argument('--no-plot', action='store_true')
+    parser.add_argument('--viz', action='store_true', help='Live visualizer: show map, particles, and trails updating in real time.')
     parser.add_argument('--zupt-window', type=float, default=2.0, dest='zupt_window_s')
     parser.add_argument('--zaru-std', type=float, default=0.03)
     parser.add_argument('--fixed-cov', nargs=2, type=float, default=[0.1, 1.0])
     parser.add_argument('--rate-hz', type=float, default=10.0, dest='rate_hz')
     return parser.parse_args()
+
+
+# ---------------------------------------------------------------------------
+# Live visualizer
+# ---------------------------------------------------------------------------
+
+class RealtimeViz:
+    """Matplotlib live display of the streaming KF + PF."""
+
+    def __init__(self, occ, p_gt_map, graph, title='', update_every_s=0.5):
+        import matplotlib
+        matplotlib.use('TkAgg')
+        import matplotlib.pyplot as plt
+        self._plt = plt
+        self._update_every_s = update_every_s
+        self._last_wall = 0.0
+
+        fig, ax = plt.subplots(1, 1, figsize=(10, 10))
+        self._fig = fig
+        self._ax = ax
+
+        # Draw occupancy map
+        if occ is not None:
+            extent = [occ.origin_x, occ.origin_x + occ.nx * occ.res,
+                      occ.origin_y, occ.origin_y + occ.ny * occ.res]
+            ax.imshow(occ.occupied.astype(float).T, origin='lower', cmap='gray_r',
+                      extent=extent, alpha=0.4, vmin=0, vmax=1)
+
+        # Trails (will grow). GPS is revealed only up to the current sample.
+        self._gps_line, = ax.plot([], [], color='green', lw=1.2, alpha=0.8, label='gps')
+        self._gps_dot, = ax.plot([], [], 'o', color='green', ms=4, zorder=10)
+        self._kf_line, = ax.plot([], [], color='blue', lw=1.2, alpha=0.8, label='iekf')
+        self._pf_line, = ax.plot([], [], color='red', lw=1.5, label='pf')
+        self._particles_scat = ax.scatter([], [], s=3, c='orange', alpha=0.45, label='particles')
+        self._pf_dot, = ax.plot([], [], 'o', color='red', ms=6, zorder=10)
+        self._kf_dot, = ax.plot([], [], 'o', color='blue', ms=5, zorder=10)
+
+        # Text overlay
+        self._text = ax.text(0.02, 0.98, '', transform=ax.transAxes, va='top', fontsize=9,
+                             fontfamily='monospace', bbox=dict(facecolor='white', alpha=0.8))
+
+        ax.set_title(title)
+        ax.legend(loc='upper right', fontsize=8)
+        ax.set_aspect('equal')
+
+        # Auto-zoom to GT with margin
+        margin = 100
+        ax.set_xlim(p_gt_map[:, 0].min() - margin, p_gt_map[:, 0].max() + margin)
+        ax.set_ylim(p_gt_map[:, 1].min() - margin, p_gt_map[:, 1].max() + margin)
+
+        self._gps_xs, self._gps_ys = [], []
+        self._kf_xs, self._kf_ys = [], []
+        self._pf_xs, self._pf_ys = [], []
+
+        plt.ion()
+        plt.show(block=False)
+        fig.canvas.draw()
+        fig.canvas.flush_events()
+
+    def update(self, sim_time, speed, stationary, pf_pos, kf_pos, gps_pos, particles, n_steps, n_gps):
+        """Called at each PF step. Throttled to update_every_s wall time."""
+        self._gps_xs.append(gps_pos[0])
+        self._gps_ys.append(gps_pos[1])
+        self._pf_xs.append(pf_pos[0])
+        self._pf_ys.append(pf_pos[1])
+        self._kf_xs.append(kf_pos[0])
+        self._kf_ys.append(kf_pos[1])
+
+        now = _time.time()
+        if now - self._last_wall < self._update_every_s:
+            return
+        self._last_wall = now
+
+        self._gps_line.set_data(self._gps_xs, self._gps_ys)
+        self._gps_dot.set_data([gps_pos[0]], [gps_pos[1]])
+        self._kf_line.set_data(self._kf_xs, self._kf_ys)
+        self._pf_line.set_data(self._pf_xs, self._pf_ys)
+        self._pf_dot.set_data([pf_pos[0]], [pf_pos[1]])
+        self._kf_dot.set_data([kf_pos[0]], [kf_pos[1]])
+
+        if particles is not None:
+            px = np.array([p.x for p in particles])
+            py = np.array([p.y for p in particles])
+            self._particles_scat.set_offsets(np.column_stack([px, py]))
+
+        status = 'STOP' if stationary else '{:.1f} m/s'.format(speed)
+        self._text.set_text(
+            't={:.0f}s  step={}  {}\nGPS updates: {}'.format(
+                sim_time, n_steps, status, n_gps))
+
+        self._fig.canvas.draw_idle()
+        self._fig.canvas.flush_events()
+
+    def finish(self):
+        self._plt.ioff()
+        self._plt.show()
 
 
 # ---------------------------------------------------------------------------
@@ -203,31 +290,37 @@ def main():
     cli = parse_cli()
     name, t, ang_gt, p_gt, v_gt, u, lla0, gps = load_recording(cli)
     meta = load_map_metadata(cli.map)
+    from main_pf import utm_start_pose
+    init_xy, yaw = utm_start_pose(lla0, meta)
+    cos_y, sin_y = math.cos(yaw), math.sin(yaw)
 
-    # ---- Streaming KF at full rate ----
-    started = _time.time()
-    kf = StreamingIEKF(ang_gt[0], u[0], cov_lat=cli.fixed_cov[0], cov_up=cli.fixed_cov[1],
-                       zaru_std=cli.zaru_std, zupt_window_s=cli.zupt_window_s)
+    # GT in map frame (for scoring and viz)
+    ang0 = np.zeros(3)
+    _, _, p_gt_map = map_frame_pose(
+        np.tile(ang0, (len(p_gt), 1)), np.zeros((len(p_gt), 3)),
+        np.asarray(p_gt, dtype=np.float64), yaw, init_xy, 0.0)
+
     N = len(t)
-    v_all = np.zeros((N, 3))
-    p_all = np.zeros((N, 3))
-    zupt_mask = np.zeros(N, dtype=bool)
-    for i in range(1, N):
-        dt = float(t[i] - t[i - 1])
-        v_all[i], p_all[i], zupt_mask[i] = kf.step(u[i], dt)
-    kf_time = _time.time() - started
-    print('Streaming KF: {:.1f} s, ZUPT {:.1f}%'.format(kf_time, 100.0 * zupt_mask.mean()))
-
-    # ---- Prepare map-frame velocity for the PF ----
-    prep = pf_vec.prepare_input(v_all, p_gt, lla0, meta)
-    v_map = prep['v_map']
-
-    # ---- Streaming PF at rate_hz ----
-    pf_started = _time.time()
     graph = RoadGraph(cli.centreline)
+
+    # GPS schedule (uses GT map positions as the "GPS fixes")
+    gps_sched = pf_vec.make_gps_schedule(
+        t, p_gt_map if gps else None,
+        gps['gps_accuracy'] if gps else None,
+        gps['gps_age'] if gps else None,
+        pf_vec.GPS_INTERVAL_S)
+
+    mag_yaw = np.asarray(ang_gt[:, 2], dtype=np.float64)
+
+    # ---- Init KF ----
+    started = _time.time()
+    kf = StreamingIEKF(ang_gt[0], cov_lat=cli.fixed_cov[0], cov_up=cli.fixed_cov[1],
+                       zaru_std=cli.zaru_std, zupt_window_s=cli.zupt_window_s)
+
+    # ---- Init PF ----
     params = pf_vec.make_params('centreline', num_particles=cli.num_particles,
                                 seed=cli.seed, use_scale=cli.scale)
-    particles, rng = init_road_particles(graph, prep['init_xy'], params)
+    particles, rng = init_road_particles(graph, init_xy, params)
     step_prm = copy.copy(params)
 
     mag_aid = None
@@ -235,42 +328,61 @@ def main():
         mag_aid = MagAid(
             road_weight=0.1 if cli.mag_road_weight is None else cli.mag_road_weight,
             bias_weight=0.1 if cli.mag_bias_weight is None else cli.mag_bias_weight)
-    mag_yaw = np.asarray(ang_gt[:, 2], dtype=np.float64)
 
-    gps_sched = pf_vec.make_gps_schedule(
-        t, prep['p_gt_map'] if gps else None,
-        gps['gps_accuracy'] if gps else None,
-        gps['gps_age'] if gps else None,
-        pf_vec.GPS_INTERVAL_S)
+    # ---- Live visualizer ----
+    viz = None
+    if cli.viz:
+        occ = load_occupancy_map(cli.map)
+        viz = RealtimeViz(occ, p_gt_map, graph, title=name)
 
-    # Same step boundaries as pf_vec.step_schedule: a step ends at the first
-    # sample at or past each 1/rate_hz mark, and its dt is the real gap.
-    mark_k = 1
-    last_b = 0
-    cum = np.zeros(2)
-    cum_last = np.zeros(2)
+    # ---- Storage ----
+    v_all = np.zeros((N, 3))
+    p_all = np.zeros((N, 3))
+    zupt_mask = np.zeros(N, dtype=bool)
+    n_zupt = 0
+
     est = estimate_road(particles, (particles[0].x, particles[0].y), params)
     last_xy = est['xy']
-
     pf_positions = [(0, est['p'])]
     pf_step_times = [float(t[0])]
     n_gps = 0
     n_gps_held = 0
     n_gps_spawn = 0
     gps_fixes = []
-    frames = [(0, [])]
 
+    # PF step schedule state
+    mark_k = 1
+    last_b = 0
+    disp_x, disp_y = 0.0, 0.0
+
+    # ---- Single interleaved loop: KF at 100 Hz, PF at 10 Hz ----
     for i in range(1, N):
-        cum = cum + v_map[i, :2] * (t[i] - t[i - 1])
+        dt_i = float(t[i] - t[i - 1])
 
+        # --- KF step ---
+        v_i, p_i, stationary = kf.step(u[i], dt_i)
+        v_all[i] = v_i
+        p_all[i] = p_i
+        zupt_mask[i] = stationary
+        if stationary:
+            n_zupt += 1
+
+        # --- Rotate KF velocity to map frame ---
+        vx_map = cos_y * v_i[0] - sin_y * v_i[1]
+        vy_map = sin_y * v_i[0] + cos_y * v_i[1]
+
+        # --- Accumulate displacement for PF ---
+        disp_x += vx_map * dt_i
+        disp_y += vy_map * dt_i
+
+        # --- PF step at each 0.1 s mark ---
         at_mark = t[i] >= t[0] + mark_k / float(cli.rate_hz) - 1e-9
         if at_mark or i == N - 1:
             while t[i] >= t[0] + mark_k / float(cli.rate_hz) - 1e-9:
                 mark_k += 1
             step_dt = float(t[i] - t[last_b])
-            disp = cum - cum_last
-            vx = float(disp[0] / step_dt)
-            vy = float(disp[1] / step_dt)
+            vx = disp_x / step_dt
+            vy = disp_y / step_dt
             r = math.sqrt(step_dt / pf_vec.DT_REF)
             step_prm.heading_walk_sigma_rad = params.heading_walk_sigma_rad * r
             step_prm.heading_rate_walk_sigma_radps = params.heading_rate_walk_sigma_radps * r
@@ -280,7 +392,6 @@ def main():
             if gps_sched is not None:
                 fix = gps_sched.fix(float(t[i]), i, math.hypot(vx, vy))
 
-            cloud = particles
             particles, est, gps_applied, n_spawn = pf_step_road(
                 particles, vx, vy, step_dt, graph, step_prm, rng, last_xy,
                 mag=mag_aid,
@@ -297,17 +408,32 @@ def main():
             pf_positions.append((i, est['p']))
             pf_step_times.append(float(t[i]))
 
-            last_b = i
-            cum_last = cum
+            if viz is not None:
+                # KF position in map frame
+                kf_map_x = init_xy[0] + cos_y * p_i[0] - sin_y * p_i[1]
+                kf_map_y = init_xy[1] + sin_y * p_i[0] + cos_y * p_i[1]
+                viz.update(
+                    sim_time=float(t[i] - t[0]),
+                    speed=math.hypot(vx, vy),
+                    stationary=stationary,
+                    pf_pos=est['p'],
+                    kf_pos=(kf_map_x, kf_map_y),
+                    gps_pos=p_gt_map[i],
+                    particles=particles,
+                    n_steps=len(pf_positions),
+                    n_gps=n_gps)
 
-    pf_time = _time.time() - pf_started
+            last_b = i
+            disp_x, disp_y = 0.0, 0.0
+
     total_time = _time.time() - started
-    print('Streaming PF: {:.1f} s, total: {:.1f} s'.format(pf_time, total_time))
+    zupt_pct = 100.0 * n_zupt / max(N - 1, 1)
+    print('Streaming KF+PF: {:.1f} s, ZUPT {:.1f}%'.format(total_time, zupt_pct))
 
     # ---- Interpolate PF to full rate for scoring ----
     step_indices = np.array([idx for idx, _ in pf_positions])
     step_map = np.array([pos for _, pos in pf_positions])
-    p_pf_full = pf_vec.to_full_rate(t, np.array(pf_step_times), pf_vec.map_to_enu(step_map, prep['init_xy'], prep['yaw']))
+    p_pf_full = pf_vec.to_full_rate(t, np.array(pf_step_times), pf_vec.map_to_enu(step_map, init_xy, yaw))
     p_kf = np.asarray(p_all, dtype=np.float64)
 
     pf_score = metrics(p_pf_full[::10], p_gt[::10], t[::10],
@@ -346,9 +472,9 @@ def main():
         heading_deg=pf_score.heading_deg, speed_scale=pf_score.speed_scale,
         kf_ate_m=kf_score[0], kf_rte60_m=kf_score[1], kf_final_m=kf_score[2],
         kf_heading_deg=kf_score.heading_deg, kf_speed_scale=kf_score.speed_scale,
-        runtime_s=total_time, kf_runtime_s=kf_time, pf_runtime_s=pf_time,
+        runtime_s=total_time,
         rate_hz=cli.rate_hz, zupt_window_s=cli.zupt_window_s, zaru_std=cli.zaru_std,
-        zupt_pct=float(100.0 * zupt_mask.mean()),
+        zupt_pct=zupt_pct,
     )
     if cli.gps or cli.gps_spawn:
         result['gps_interval_s'] = pf_vec.GPS_INTERVAL_S
@@ -360,18 +486,21 @@ def main():
         json.dump(result, f, indent=1)
     print('Wrote {}'.format(os.path.join(out_dir, tag + '.json')))
 
+    if viz is not None:
+        viz.finish()
+
     if cli.no_plot:
         return
     # Plot
-    occ = load_occupancy_map(cli.map)
+    occ_plot = load_occupancy_map(cli.map) if not cli.viz else occ
     b = step_indices
     p_kf_map = map_frame_pose(np.zeros_like(p_kf), np.zeros_like(p_kf), p_kf,
-                               prep['yaw'], prep['init_xy'], 0.0)[2][b]
+                               yaw, init_xy, 0.0)[2][b]
     particles_xy = np.array([[r.x, r.y] for r in particles], dtype=np.float64)
     particles_log_w = np.array([r.log_w for r in particles], dtype=np.float64)
     title = '{}  realtime  {} particles'.format(name, cli.num_particles)
     png = os.path.join(out_dir, tag + '.png')
-    plot_pf(png, occ, step_map, p_kf_map, prep['p_gt_map'][b], particles_xy, particles_log_w, title,
+    plot_pf(png, occ_plot, step_map, p_kf_map, p_gt_map[b], particles_xy, particles_log_w, title,
             gps_fixes=gps_fixes)
     print('Wrote {}'.format(png))
 
