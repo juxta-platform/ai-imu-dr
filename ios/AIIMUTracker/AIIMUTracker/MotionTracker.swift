@@ -88,6 +88,8 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     private var alignReady = false
     private var pfDisp = SIMD2<Double>(repeating: 0)
     private var pfClock = 0.0
+    private var pfElapsed = 0.0
+    private var pfMarks = 0
     private var initClock = 0.0
     private var travelHeading = 0.0
     private var travelSpeed = 0.0
@@ -249,6 +251,8 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         retryAt = .distantPast
         pfDisp = .zero
         pfClock = 0
+        pfElapsed = 0
+        pfMarks = 0
         initClock = 0
         travelSpeed = 0
         lastTimestamp = nil
@@ -457,6 +461,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
                 let xy = truePlanar(iekf.p.x, iekf.p.y)
                 if let created = CentrelineFilter(graph: graph, xy: xy) {
                     pf = created
+                    resetPFSchedule()
                     roadPoint = created.position
                     clearRoadNote = true
                     justCreated = true
@@ -469,13 +474,18 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
             let vel = truePlanar(iekf.v.x, iekf.v.y)
             pfDisp += vel * dt
             pfClock += dt
-            var steps = 0
-            while pfClock >= 0.1 && steps < 5 {
+            pfElapsed += dt
+            // Same schedule as pf_vec.step_schedule: one step on the first sample
+            // at or past each 0.1 s mark, with dt the real time since the last step.
+            if pfElapsed >= Double(pfMarks + 1) * 0.1 - 1e-9 {
+                while pfElapsed >= Double(pfMarks + 1) * 0.1 - 1e-9 {
+                    pfMarks += 1
+                }
                 let vx = pfDisp.x / pfClock
                 let vy = pfDisp.y / pfClock
                 let fix = heldGpsLocked()
                 let stepped = filterPF.step(
-                    graph: graph, vx: vx, vy: vy, dt: 0.1,
+                    graph: graph, vx: vx, vy: vy, dt: pfClock,
                     gps: fix?.xy, accuracy: fix?.accuracy ?? .nan, arrival: fix?.stamp,
                     useGPS: gpsWeight, gpsSpawn: gpsSpawn, magYaw: magYaw, useMag: magWeight
                 )
@@ -483,11 +493,6 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
                 if stepped.gpsSpawned { gpsSpawned = true }
                 travelHeading = atan2(vy, vx)
                 travelSpeed = hypot(vx, vy)
-                pfClock -= 0.1
-                pfDisp = SIMD2(vx * pfClock, vy * pfClock)
-                steps += 1
-            }
-            if pfClock >= 0.1 {
                 pfClock = 0
                 pfDisp = .zero
             }
@@ -510,6 +515,13 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
             clearRoadNote: clearRoadNote,
             gpsSpawned: gpsSpawned
         ), fetch: fetch)
+    }
+
+    private func resetPFSchedule() {
+        pfDisp = .zero
+        pfClock = 0
+        pfElapsed = 0
+        pfMarks = 0
     }
 
     private func apply(_ update: TrackUpdate, generation: Int) {
@@ -781,6 +793,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
             return
         }
         pf = created
+        resetPFSchedule()
         let pos = created.position
         stateLock.unlock()
         DispatchQueue.main.async {
