@@ -158,6 +158,8 @@ def parse_cli():
     parser.add_argument('--zaru-std', type=float, default=0.03)
     parser.add_argument('--fixed-cov', nargs=2, type=float, default=[0.1, 1.0])
     parser.add_argument('--rate-hz', type=float, default=10.0, dest='rate_hz')
+    parser.add_argument('--mount-rpy', nargs=3, type=float, metavar=('ROLL', 'PITCH', 'YAW'),
+                        help='Fixed phone->car rotation [roll, pitch, yaw] in degrees.')
     return parser.parse_args()
 
 
@@ -269,6 +271,9 @@ def load_recording(cli):
     args = PhoneArgs()
     args.csv_path = csv_path
     args.test_sequences = [os.path.splitext(os.path.basename(csv_path))[0]]
+    if cli.mount_rpy is not None:
+        args.mount_rpy_deg = cli.mount_rpy
+        args.estimate_mount = False
     dataset = load_phone_dataset(args)
     name = dataset.datasets[0]
     t, ang_gt, p_gt, v_gt, u = prepare_data(args, dataset, name, 0, to_numpy=True)
