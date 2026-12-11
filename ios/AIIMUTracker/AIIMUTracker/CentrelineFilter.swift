@@ -9,7 +9,7 @@ import simd
 // holds no particle but does hold a centreline, the lowest-weight 5% are
 // replaced by new particles on that centreline.
 // The magnetometer weight is also optional and matches --mag-road-weight
-// and --mag-bias-weight at 0.1.
+// and --mag-bias-weight at 1.
 
 struct RoadParticle {
     var edge: Int
@@ -162,7 +162,7 @@ final class CentrelineFilter {
         let cap = 30.0 * .pi / 180
         let roadError = min(abs(wrapAngle(road - ref)), cap)
         let biasError = min(abs(wrapAngle(heading - ref)), cap)
-        part.logW -= dt * (0.1 * roadError * roadError + 0.1 * biasError * biasError)
+        part.logW -= dt * (1 * roadError * roadError + 1 * biasError * biasError)
     }
 
     private func chooseExit(graph: RoadGraph, node: Int, arrival: Int, heading: Double) -> (edge: Int, direction: Int)? {
