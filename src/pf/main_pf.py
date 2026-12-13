@@ -121,11 +121,11 @@ def load_phone_dataset(args):
             if name.endswith('.p')
         }
         if set(args.test_sequences) <= existing and _pickles_match_mount(args) and \
-                _pickles_have_lla0(args):
+                _pickles_have_lla0(args) and _pickles_have_att_age(args):
             print('Pickles already present in {}; reusing them.'.format(args.path_data_save))
             args.read_data = 0
         elif set(args.test_sequences) <= existing:
-            print('Reconverting {}: mount setting differs or the start fix (lla0) is missing.'.format(
+            print('Reconverting {}: mount setting differs, or lla0 / heading age is missing.'.format(
                 args.path_data_save))
     if args.read_data:
         PhoneDataset.read_data(args)
@@ -138,6 +138,13 @@ def load_phone_dataset(args):
 def _pickles_have_lla0(args):
     for name in args.test_sequences:
         if 'lla0' not in PhoneDataset.load(os.path.join(args.path_data_save, name + '.p')):
+            return False
+    return True
+
+
+def _pickles_have_att_age(args):
+    for name in args.test_sequences:
+        if 'att_age' not in PhoneDataset.load(os.path.join(args.path_data_save, name + '.p')):
             return False
     return True
 

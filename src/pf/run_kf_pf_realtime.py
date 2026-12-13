@@ -280,20 +280,24 @@ def load_recording(cli):
     loaded = PhoneDataset.load(args.path_data_save, name)
     if 'lla0' not in loaded:
         raise SystemExit('Recording pickle has no lla0; the map start fix needs it.')
+    source = loaded
+    needs_gps = cli.gps or cli.gps_spawn
+    if 'att_age' not in source or (needs_gps and ('gps_accuracy' not in source or 'gps_age' not in source)):
+        from iphone_dataset import csv_to_mondict
+        source = csv_to_mondict(csv_path, name)
     gps = None
-    if cli.gps or cli.gps_spawn:
-        source = loaded
-        if 'gps_accuracy' not in loaded or 'gps_age' not in loaded:
-            from iphone_dataset import csv_to_mondict
-            source = csv_to_mondict(csv_path, name)
+    if needs_gps:
         gps = {key: np.asarray(source[key], dtype=np.float64).reshape(-1)
                for key in ('gps_accuracy', 'gps_age')}
-    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps
+    att_age = np.asarray(source['att_age'], dtype=np.float64).reshape(-1)
+    if len(att_age) != len(t):
+        raise SystemExit('att_age length {} != trajectory {}'.format(len(att_age), len(t)))
+    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps, att_age
 
 
 def main():
     cli = parse_cli()
-    name, t, ang_gt, p_gt, v_gt, u, lla0, gps = load_recording(cli)
+    name, t, ang_gt, p_gt, v_gt, u, lla0, gps, att_age = load_recording(cli)
     meta = load_map_metadata(cli.map)
     from main_pf import utm_start_pose
     init_xy, yaw = utm_start_pose(lla0, meta)
@@ -401,6 +405,7 @@ def main():
                 particles, vx, vy, step_dt, graph, step_prm, rng, last_xy,
                 mag=mag_aid,
                 mag_yaw=math.nan if mag_aid is None else float(mag_yaw[i]),
+                att_age=math.inf if mag_aid is None else float(att_age[i]),
                 gps_xy=None if fix is None else fix[0],
                 gps_radius_m=None if fix is None else fix[1],
                 gps_spawn=cli.gps_spawn)

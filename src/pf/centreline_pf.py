@@ -230,7 +230,8 @@ def _choose_exit(graph, node, arrival_edge, heading, rng, sigma=0.5):
     return options[int(rng.choice(len(options), p=prob))]
 
 
-def step_road_particle(part, dt, vx, vy, graph, params, rng, mag=None, mag_yaw=math.nan):
+def step_road_particle(part, dt, vx, vy, graph, params, rng, mag=None, mag_yaw=math.nan,
+                       att_age=math.inf):
     prm = params
     k = 0.1 if prm.noise_per_s else 1.0
     part.heading_rate = min(max(
@@ -264,7 +265,7 @@ def step_road_particle(part, dt, vx, vy, graph, params, rng, mag=None, mag_yaw=m
     err = _wrap(heading - math.atan2(ty, tx))
     part.log_w -= 0.4 * err * err * dt
     if mag is not None:
-        mag.weigh(part, heading, math.atan2(ty, tx), speed, mag_yaw, dt, rng)
+        mag.weigh(part, heading, math.atan2(ty, tx), speed, mag_yaw, dt, rng, att_age)
     part.blocked_ema += prm.blocked_ema_alpha * (abs(err) / math.pi - part.blocked_ema)
     # Travel the inertial distance along the road. The heading error is a weight, not a brake,
     # so a particle still reaches the next junction when the road it is on points the wrong way.
@@ -307,7 +308,7 @@ class MagAid(object):
     ``offset_walk_deg`` per sqrt(s). With ref = magnetometer heading + offset, the log weight drops by
     ``dt * (road_weight * e_road^2 + bias_weight * e_bias^2)``, where e_road is the edge direction
     minus ref and e_bias is the particle heading minus ref, each capped at ``cap_deg`` so a magnetic
-    disturbance costs every particle the same.
+    disturbance costs every particle the same. A heading older than 0.5 s is not a measurement.
     """
 
     def __init__(self, road_weight=0.1, bias_weight=0.1, cap_deg=30.0, min_speed=3.0,
@@ -318,9 +319,10 @@ class MagAid(object):
         self.min_speed = float(min_speed)
         self.offset_walk = math.radians(offset_walk_deg)
 
-    def weigh(self, part, heading, road, speed, mag_yaw, dt, rng):
-        """``heading``: particle heading (IEKF + heading_bias); ``road``: its edge direction, rad."""
-        if speed < self.min_speed or not math.isfinite(mag_yaw):
+    def weigh(self, part, heading, road, speed, mag_yaw, dt, rng, att_age=math.inf):
+        """``heading``: particle heading (IEKF + heading_bias); ``road``: its edge direction, rad.
+        ``att_age``: seconds since the last valid heading sample."""
+        if speed < self.min_speed or not math.isfinite(mag_yaw) or att_age > 0.5:
             return
         if math.isnan(part.mag_offset):
             part.mag_offset = _wrap(heading - mag_yaw)
@@ -606,9 +608,9 @@ def spawn_gps_particles(particles, graph, gps_xy, radius_m, vx, vy, params, rng,
 
 
 def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, mag=None, mag_yaw=math.nan,
-                 gps_xy=None, gps_radius_m=None, gps_spawn=False):
+                 gps_xy=None, gps_radius_m=None, gps_spawn=False, att_age=math.inf):
     for part in particles:
-        step_road_particle(part, dt, vx, vy, graph, params, rng, mag, mag_yaw)
+        step_road_particle(part, dt, vx, vy, graph, params, rng, mag, mag_yaw, att_age)
     if turn is not None:
         turn.step(particles, vx, vy, dt, rng)
     n_spawn = 0
@@ -626,10 +628,11 @@ def pf_step_road(particles, vx, vy, dt, graph, params, rng, last_xy, turn=None, 
 
 def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_noise=False, turn=None,
                    mag=None, mag_yaw=None, observe=None, gps_xy=None, gps_accuracy=None,
-                   gps_age=None, gps_interval_s=None, gps_spawn=False):
+                   gps_age=None, gps_interval_s=None, gps_spawn=False, att_age=None):
     """Run the centreline PF end-to-end.
     ``turn`` / ``mag``: None, or TurnJump / MagAid keyword overrides (a dict, {} for its defaults).
-    ``mag_yaw``: magnetometer heading per sample, rad (needed with ``mag``)."""
+    ``mag_yaw``: magnetometer heading per sample, rad (needed with ``mag``).
+    ``att_age``: seconds since the last valid heading sample. Missing, or older than 0.5 s, skips the magnetometer weight."""
     import pf_vec
     started = time.time()
     t = np.asarray(t, dtype=np.float64)
@@ -687,7 +690,8 @@ def run_centreline(t, v_map, init_xy, graph, params, rate_hz=None, continuous_no
             step_prm, rng, last_xy, turn_jump, mag_aid,
             math.nan if mag_aid is None else float(mag_yaw[b[i]]),
             gps_xy=None if fix is None else fix[0], gps_radius_m=None if fix is None else fix[1],
-            gps_spawn=gps_spawn)
+            gps_spawn=gps_spawn,
+            att_age=math.inf if att_age is None or mag_aid is None else float(att_age[b[i]]))
         if gps_applied:
             n_gps += 1
             n_gps_held += 0 if fix[2] else 1

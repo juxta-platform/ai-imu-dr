@@ -192,6 +192,14 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
     # Leading samples without attitude take the first valid one (filter inits from ang_gt[0])
     q_ok = np.isfinite(np.stack([qx, qy, qz, qw], axis=1)).all(axis=1)
     ang_gt[:int(np.argmax(q_ok))] = ang_gt[int(np.argmax(q_ok))]
+    # Seconds since the last finite true-north quaternion. Held yaw stays in ang_gt;
+    # att_age tells the particle filter when that yaw is no longer a measurement.
+    att_age = np.empty(len(t), dtype=np.float64)
+    last_att_t = np.nan
+    for i in range(len(t)):
+        if q_ok[i]:
+            last_att_t = t[i]
+        att_age[i] = (t[i] - last_att_t) if np.isfinite(last_att_t) else np.inf
 
     # Phones were mounted in different poses; KITTI nets/filter assume a car-aligned IMU,
     # so express u and attitude in the estimated car frame (Rot_c_i only refines small residuals).
@@ -235,6 +243,7 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
         ang_gt = ang_gt[i0:i_end]
         acc_f = acc_f[i0:i_end]
         age_f = age_f[i0:i_end]
+        att_age = att_age[i0:i_end]
 
     dt = np.diff(t)
     cprint(
@@ -256,6 +265,7 @@ def csv_to_mondict(csv_path, name, estimate_mount=False, mount_rpy_deg=None):
         'lla0': lla0,
         'gps_accuracy': torch.from_numpy(np.ascontiguousarray(acc_f)).float(),
         'gps_age': torch.from_numpy(np.ascontiguousarray(age_f)).float(),
+        'att_age': torch.from_numpy(np.ascontiguousarray(att_age)).float(),
         'estimate_mount': bool(estimate_mount) and mount_rpy_deg is None,
         'mount_rpy_deg': list(mount_rpy_deg) if mount_rpy_deg is not None else None,
     }

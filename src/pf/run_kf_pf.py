@@ -105,20 +105,24 @@ def load_recording(cli):
     loaded = PhoneDataset.load(args.path_data_save, name)
     if 'lla0' not in loaded:
         raise SystemExit('Recording pickle has no lla0; the map start fix needs it.')
+    source = loaded
+    needs_gps = cli.gps or cli.gps_spawn
+    if 'att_age' not in source or (needs_gps and ('gps_accuracy' not in source or 'gps_age' not in source)):
+        from iphone_dataset import csv_to_mondict
+        source = csv_to_mondict(
+            csv_path, name, estimate_mount=args.estimate_mount,
+            mount_rpy_deg=getattr(args, 'mount_rpy_deg', None))
     gps = None
-    if cli.gps or cli.gps_spawn:
-        source = loaded
-        if 'gps_accuracy' not in loaded or 'gps_age' not in loaded:
-            from iphone_dataset import csv_to_mondict
-            source = csv_to_mondict(
-                csv_path, name, estimate_mount=args.estimate_mount,
-                mount_rpy_deg=getattr(args, 'mount_rpy_deg', None))
+    if needs_gps:
         gps = {key: np.asarray(source[key], dtype=np.float64).reshape(-1)
                for key in ('gps_accuracy', 'gps_age')}
         for key, values in gps.items():
             if len(values) != len(t):
                 raise SystemExit('{} length {} != trajectory {}'.format(key, len(values), len(t)))
-    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps
+    att_age = np.asarray(source['att_age'], dtype=np.float64).reshape(-1)
+    if len(att_age) != len(t):
+        raise SystemExit('att_age length {} != trajectory {}'.format(len(att_age), len(t)))
+    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps, att_age
 
 
 def run_kalman(cli, t, u, v_gt, p_gt, ang_gt):
@@ -185,7 +189,7 @@ def _frame_observer(t_step):
     return frames, observe
 
 
-def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps):
+def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps, att_age):
     prep = pf_vec.prepare_input(v, p_gt, lla0, meta)
     gps_args = {} if gps is None else dict(
         gps_xy=prep['p_gt_map'], gps_accuracy=gps['gps_accuracy'], gps_age=gps['gps_age'])
@@ -213,7 +217,8 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps):
             mag, mag_yaw = None, None
         out = run_centreline(
             t, prep['v_map'], prep['init_xy'], RoadGraph(cli.centreline), params,
-            turn={} if cli.turn_jump else None, mag=mag, mag_yaw=mag_yaw, observe=observe,
+            turn={} if cli.turn_jump else None, mag=mag, mag_yaw=mag_yaw, att_age=att_age,
+            observe=observe,
             gps_spawn=cli.gps_spawn, **dict(step, **gps_args))
     else:
         if cli.scale or cli.turn_jump or cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
@@ -266,7 +271,7 @@ def _result_tag(name, mode, cli, rot_deg):
 
 def main():
     cli = parse_cli()
-    name, t, ang_gt, p_gt, v_gt, u, lla0, gps = load_recording(cli)
+    name, t, ang_gt, p_gt, v_gt, u, lla0, gps, att_age = load_recording(cli)
     meta = load_map_metadata(cli.map)
     if meta is None or 'utm_epsg' not in meta:
         raise SystemExit('Map metadata with utm_epsg is required next to the occupancy npy.')
@@ -299,7 +304,7 @@ def main():
     rot_deg = None
     if cli.start_align:
         v, rot_deg = rotate_start(v, p, p_gt, v_gt)
-    mode, prep, out, frames = run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps)
+    mode, prep, out, frames = run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps, att_age)
     p_enu = pf_vec.to_full_rate(t, out['t_step'], pf_vec.map_to_enu(out['p_map'], prep['init_xy'], prep['yaw']))
     p_kf = np.asarray(p, dtype=np.float64)
     if rot_deg is not None:
