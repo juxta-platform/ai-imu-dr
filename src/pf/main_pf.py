@@ -222,18 +222,21 @@ def rotate_velocity_to_map(v_iekf, yaw_offset_rad):
 
 def plot_pf(path, occ, p_pf, p_kf, p_gt, particles_xy, particles_log_w, title, gps_fixes=None):
     fig, ax = plt.subplots(figsize=(8, 8))
+    # Same blend as the HTML: the black-and-white map is drawn at 35% opacity
+    # on white, so roads stay white and blocked cells become grey.
+    occupied = occ.occupied.astype(float).T
     ax.imshow(
-        occ.occupied.astype(float).T, origin='lower', cmap='gray_r',
+        1.0 - 0.35 * occupied, origin='lower', cmap='gray',
         vmin=0.0, vmax=1.0, interpolation='nearest',
         extent=[
             occ.origin_x, occ.origin_x + occ.nx * occ.res,
             occ.origin_y, occ.origin_y + occ.ny * occ.res,
         ])
     if p_gt is not None:
-        ax.plot(p_gt[:, 0], p_gt[:, 1], color='0.45', lw=1.0, label='gps')
+        ax.plot(p_gt[:, 0], p_gt[:, 1], color='#248c46', lw=1.0, label='gps')
     if p_kf is not None:
-        ax.plot(p_kf[:, 0], p_kf[:, 1], color='C1', lw=1.0, label='iekf')
-    ax.plot(p_pf[:, 0], p_pf[:, 1], color='C0', lw=1.5, label='pf')
+        ax.plot(p_kf[:, 0], p_kf[:, 1], color='#1976d2', lw=1.0, label='iekf')
+    ax.plot(p_pf[:, 0], p_pf[:, 1], color='#d62728', lw=1.5, label='pf')
     weights = normalized_weights(particles_log_w)
     ax.scatter(
         particles_xy[:, 0], particles_xy[:, 1], c=weights, s=12, cmap='plasma',
