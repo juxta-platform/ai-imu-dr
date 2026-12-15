@@ -9,6 +9,12 @@ Usage (from src/):
     python pf/run_kf_pf_realtime.py data/our_data/recording.csv \\
         --map /path/to/occupancy.npy --centreline /path/to/roads.json \\
         --scale --seed 0 --out results/kf_pf_realtime
+
+    python pf/run_kf_pf_realtime.py data/our_data/recording.csv \\
+        --map /path/to/occupancy.npy --centreline /path/to/roads.json \\
+        --scale --mag-road-weight 1 --mag-bias-weight 1 --seed 0 \\
+        --zupt-hard --game-rv-meas --tilt-gap 5 --level-stops 5 --shock-gyro 1.5 --shock-delay \\
+        --zupt-smooth 0.2 0.03 --stop-speed 0.5 --bias-bound 30 --no-plot
 """
 import argparse
 import collections
@@ -28,11 +34,9 @@ from centreline_pf import (
     MagAid,
 )
 from eval_pf import metrics, path_velocity
-from iphone_dataset import PhoneDataset
-from main_iphone import PhoneArgs
-from main_pf import load_phone_dataset, map_frame_pose, plot_pf, load_occupancy_map
+from main_pf import map_frame_pose, plot_pf, load_occupancy_map
 from particle_filter import load_map_metadata
-from utils import prepare_data
+from run_kf_pf import load_recording
 from utils_numpy_filter import NUMPYIEKF
 from main_kitti import KITTIParameters
 import pf_vec
@@ -44,14 +48,20 @@ import pf_vec
 
 class ZUPTWindow:
     """Causal zero-velocity detector: a ring buffer of the last ``capacity``
-    samples, same thresholds as NUMPYIEKF.detect_zupt."""
+    samples, same thresholds as NUMPYIEKF.detect_zupt.
 
-    def __init__(self, capacity=200, gyro_thresh=0.02, acc_std_thresh=0.10, gravity_tol=0.5, g=9.80655):
+    ``smooth_n`` > 1: trailing average of that many accelerometer samples, then
+    the existing variance window. Returns False until both buffers are full.
+    """
+
+    def __init__(self, capacity=200, gyro_thresh=0.02, acc_std_thresh=0.10, gravity_tol=0.5, g=9.80655,
+                 smooth_n=0):
         self.capacity = capacity
         self.gyro_thresh = gyro_thresh
         self.acc_std_thresh = acc_std_thresh
         self.gravity_tol = gravity_tol
         self.g = g
+        self.smooth_n = int(smooth_n) if smooth_n and smooth_n > 1 else 0
         self._gyro = collections.deque(maxlen=capacity)
         self._ax = collections.deque(maxlen=capacity)
         self._ay = collections.deque(maxlen=capacity)
@@ -61,9 +71,36 @@ class ZUPTWindow:
         self._ay_sum = 0.0; self._ay_sq = 0.0
         self._az_sum = 0.0; self._az_sq = 0.0
         self._anorm_sum = 0.0
+        if self.smooth_n:
+            self._sax = collections.deque(maxlen=self.smooth_n)
+            self._say = collections.deque(maxlen=self.smooth_n)
+            self._saz = collections.deque(maxlen=self.smooth_n)
+            self._sax_sum = 0.0
+            self._say_sum = 0.0
+            self._saz_sum = 0.0
 
     def push(self, gyro_norm, acc):
         """Push one sample, return True if the window says the sensor is still."""
+        ax, ay, az = float(acc[0]), float(acc[1]), float(acc[2])
+        if self.smooth_n:
+            if len(self._sax) == self.smooth_n:
+                self._sax_sum -= self._sax[0]
+                self._say_sum -= self._say[0]
+                self._saz_sum -= self._saz[0]
+            self._sax.append(ax)
+            self._say.append(ay)
+            self._saz.append(az)
+            self._sax_sum += ax
+            self._say_sum += ay
+            self._saz_sum += az
+            if len(self._sax) < self.smooth_n:
+                return False
+            ax = self._sax_sum / self.smooth_n
+            ay = self._say_sum / self.smooth_n
+            az = self._saz_sum / self.smooth_n
+        return self._push_window(gyro_norm, ax, ay, az)
+
+    def _push_window(self, gyro_norm, ax, ay, az):
         if len(self._gyro) == self.capacity:
             old_g = self._gyro[0]
             self._gyro_sum -= old_g
@@ -74,7 +111,6 @@ class ZUPTWindow:
             self._anorm_sum -= math.sqrt(old_ax ** 2 + old_ay ** 2 + old_az ** 2)
         self._gyro.append(gyro_norm)
         self._gyro_sum += gyro_norm
-        ax, ay, az = float(acc[0]), float(acc[1]), float(acc[2])
         self._ax.append(ax); self._ax_sum += ax; self._ax_sq += ax ** 2
         self._ay.append(ay); self._ay_sum += ay; self._ay_sq += ay ** 2
         self._az.append(az); self._az_sum += az; self._az_sq += az ** 2
@@ -92,18 +128,87 @@ class ZUPTWindow:
         return gyro_mean < self.gyro_thresh and acc_std < self.acc_std_thresh and grav_err < self.gravity_tol
 
 
+def _shock_hit(u, gyro_thresh, acc_thresh, g):
+    gyro = float(np.linalg.norm(u[:3]))
+    acc_n = float(np.linalg.norm(u[3:6]))
+    return gyro > gyro_thresh or abs(acc_n - g) > acc_thresh
+
+
+class ShockTracker:
+    """Causal jolt: True from the first sample over threshold until ``pad_n`` samples after the last.
+
+    The samples before the jolt are not flagged. ``shock_start`` in the filter is the sample
+    before the first hit, which is the rotation ``step_imu`` already keeps.
+    """
+
+    def __init__(self, gyro_thresh, acc_thresh, pad_n, g):
+        self.gyro_thresh = gyro_thresh
+        self.acc_thresh = acc_thresh
+        self.pad_n = int(pad_n)
+        self.g = g
+        self._remain = 0
+
+    def push(self, u):
+        if _shock_hit(u, self.gyro_thresh, self.acc_thresh, self.g):
+            self._remain = self.pad_n
+            return True
+        if self._remain > 0:
+            self._remain -= 1
+            return True
+        return False
+
+
+class DelayedShock:
+    """Same both-sides pad as NUMPYIEKF.detect_shock. The flag for sample i is known once i+pad_n has arrived."""
+
+    def __init__(self, gyro_thresh, acc_thresh, pad_n, g):
+        self.gyro_thresh = gyro_thresh
+        self.acc_thresh = acc_thresh
+        self.pad_n = int(pad_n)
+        self.g = g
+        self._hits = []
+
+    def push(self, u):
+        self._hits.append(_shock_hit(u, self.gyro_thresh, self.acc_thresh, self.g))
+
+    def flag(self, i):
+        lo = max(i - self.pad_n, 0)
+        hi = min(i + self.pad_n, len(self._hits) - 1)
+        return any(self._hits[lo:hi + 1])
+
+
 # ---------------------------------------------------------------------------
 # Streaming IEKF (one sample at a time, matches the batch filter)
 # ---------------------------------------------------------------------------
 
-class StreamingIEKF:
-    """One-sample-at-a-time IEKF, same maths as NUMPYIEKF."""
+def _median_dt(t):
+    dt = np.median(np.diff(t)) if len(t) > 1 else 0.01
+    if not np.isfinite(dt) or dt <= 0:
+        return 0.01
+    return float(dt)
 
-    def __init__(self, ang0, cov_lat=0.1, cov_up=1.0, zaru_std=0.03, zupt_window_s=2.0):
+
+class StreamingIEKF:
+    """One-sample-at-a-time IEKF. Each sample goes through NUMPYIEKF.step_imu."""
+
+    def __init__(self, ang0, cov_lat=0.1, cov_up=1.0, zaru_std=0.03, zupt_window_s=2.0,
+                 dt=0.01, n_samples=None, zupt_hard=False, zupt_smooth=None, shock_gyro_thresh=None,
+                 tilt_gap_deg=None, level_std_deg=None, game_rv_meas=False, ang_meas=None,
+                 shock_delay=False):
         self._iekf = NUMPYIEKF()
         self._iekf.filter_parameters = KITTIParameters()
         self._iekf.set_param_attr()
+        self._iekf.zupt_window_s = zupt_window_s
         self._iekf.zaru_std = zaru_std
+        self._iekf.zupt_hard = zupt_hard
+        if zupt_smooth is not None:
+            self._iekf.zupt_acc_smooth_s, self._iekf.zupt_acc_std_thresh = zupt_smooth
+        self._iekf.shock_gyro_thresh = shock_gyro_thresh
+        self._iekf.game_rv_gap_deg = tilt_gap_deg
+        self._iekf.level_std_deg = level_std_deg
+        self._iekf.game_rv_meas = game_rv_meas
+        self._iekf._ang_meas = ang_meas if game_rv_meas else None
+        self._iekf.reset_step_state()
         self.Rot = NUMPYIEKF.from_rpy(ang0[0], ang0[1], ang0[2])
         self.v = np.zeros(3)
         self.p = np.zeros(3)
@@ -113,25 +218,47 @@ class StreamingIEKF:
         self.t_c_i = np.zeros(3)
         self.P = self._iekf.init_covariance()
         self._cov = np.array([cov_lat, cov_up])
-        self._step = 0
-        cap = max(1, int(round(zupt_window_s / 0.01)))
-        self._zupt = ZUPTWindow(capacity=cap)
+        n = n_samples if n_samples is not None else 10 ** 9
+        g = float(np.linalg.norm(self._iekf.g)) if self._iekf.g is not None else 9.80655
+        cap = min(max(int(round(zupt_window_s / dt)), 1), n)
+        smooth_n = 0
+        if self._iekf.zupt_acc_smooth_s:
+            smooth_n = min(max(int(round(self._iekf.zupt_acc_smooth_s / dt)), 1), n)
+        self._zupt = ZUPTWindow(
+            capacity=cap, gyro_thresh=self._iekf.zupt_gyro_thresh,
+            acc_std_thresh=self._iekf.zupt_acc_std_thresh, gravity_tol=self._iekf.zupt_gravity_tol,
+            g=g, smooth_n=smooth_n)
+        self._shock = None
+        if shock_gyro_thresh is not None and not shock_delay:
+            pad_n = int(round(self._iekf.shock_pad_s / dt))
+            self._shock = ShockTracker(shock_gyro_thresh, self._iekf.shock_acc_thresh, pad_n, g)
 
-    def step(self, u, dt):
-        """Propagate + update one IMU sample. Returns (v, p, stationary)."""
-        self.Rot, self.v, self.p, self.b_omega, self.b_acc, self.Rot_c_i, self.t_c_i, self.P = \
-            self._iekf.propagate(self.Rot, self.v, self.p, self.b_omega, self.b_acc,
-                                 self.Rot_c_i, self.t_c_i, self.P, u, dt)
+    def _flags(self, u):
         gyro_norm = float(np.linalg.norm(u[:3]))
         stationary = self._zupt.push(gyro_norm, u[3:6])
+        shock = False if self._shock is None else self._shock.push(u)
+        return stationary, shock
+
+    def observe(self, u):
+        """Feed sample 0 to the detectors. No Kalman step; the filter state stays at the initial value."""
+        stationary, _shock = self._flags(u)
+        self._iekf._prev_zupt = bool(stationary)
+        return stationary
+
+    def step(self, u, dt, i, shock=None):
+        """Propagate + update one IMU sample. ``i`` is the sample index. Returns (v, p, stationary).
+
+        ``shock`` overrides the causal jolt flag. ``--shock-delay`` passes the both-sides pad, which is
+        known only after ``shock_pad_s`` of later samples.
+        """
+        gyro_norm = float(np.linalg.norm(u[:3]))
+        stationary = self._zupt.push(gyro_norm, u[3:6])
+        if shock is None:
+            shock = False if self._shock is None else self._shock.push(u)
         self.Rot, self.v, self.p, self.b_omega, self.b_acc, self.Rot_c_i, self.t_c_i, self.P = \
-            self._iekf.update(self.Rot, self.v, self.p, self.b_omega, self.b_acc,
-                              self.Rot_c_i, self.t_c_i, self.P, u, self._step, self._cov, stationary)
-        self._step += 1
-        if self._step % 100 == 0:
-            self.Rot = self._iekf.normalize_rot(self.Rot)
-        if self._step % 1000 == 0:
-            self.Rot_c_i = self._iekf.normalize_rot(self.Rot_c_i)
+            self._iekf.step_imu(
+                self.Rot, self.v, self.p, self.b_omega, self.b_acc, self.Rot_c_i, self.t_c_i, self.P,
+                u, dt, i, self._cov, stationary, shock)
         return self.v.copy(), self.p.copy(), stationary
 
 
@@ -157,10 +284,22 @@ def parse_cli():
     parser.add_argument('--zupt-window', type=float, default=2.0, dest='zupt_window_s')
     parser.add_argument('--zaru-std', type=float, default=0.03)
     parser.add_argument('--fixed-cov', nargs=2, type=float, default=[0.1, 1.0])
+    parser.add_argument('--zupt-hard', action='store_true', help='Hard clamp: force v=0 and reset velocity covariance during ZUPT.')
+    parser.add_argument('--game-rv-meas', action='store_true', help='Use phone roll and pitch as a measurement. Yaw stays with the filter.')
+    parser.add_argument('--tilt-gap', type=float, default=None, dest='tilt_gap_deg', help='With --game-rv-meas: use the phone tilt only when it differs from the filter by more than this, deg.')
+    parser.add_argument('--level-stops', type=float, default=None, dest='level_std_deg', help='At the start of every stop, measure the car frame as level with this noise (deg). Learns the mount roll and pitch.')
+    parser.add_argument('--shock-gyro', type=float, default=None, dest='shock_gyro_thresh', help='Skip updates during IMU bursts above this gyro norm (rad/s), then re-learn the car-to-IMU rotation.')
+    parser.add_argument('--shock-delay', action='store_true', help='Hold the filter by the jolt pad (0.1 s) so the burst is skipped before it as well as after, matching the batch detector. The estimate is that late. Needs --shock-gyro.')
+    parser.add_argument('--zupt-smooth', nargs=2, type=float, default=None, metavar=('SECONDS', 'ACC_STD'), help='Stop detector: average the accelerometer over SECONDS before its variation test and use ACC_STD (m/s^2) as that threshold, so engine idle counts as a stop. The filter still integrates the raw IMU. Off by default.')
     parser.add_argument('--rate-hz', type=float, default=10.0, dest='rate_hz')
+    parser.add_argument('--stop-speed', type=float, default=None, metavar='MPS', help='Centreline: below this Kalman speed, hold every particle (no move, no heading weight, no heading-bias or scale walk). Off by default.')
+    parser.add_argument('--bias-bound', type=float, default=None, metavar='DEG', help='Centreline: limit each particle heading bias to +/- this many degrees. Off by default.')
+    parser.add_argument('--noise-speed', type=float, default=None, metavar='MPS', help='Centreline: scale the change of each particle heading bias (its drift rate and random walk) by speed / (speed + MPS): zero when stopped, half at this speed. Off by default.')
     parser.add_argument('--mount-rpy', nargs=3, type=float, metavar=('ROLL', 'PITCH', 'YAW'),
                         help='Fixed phone->car rotation [roll, pitch, yaw] in degrees.')
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.estimate_mount = False
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -263,38 +402,6 @@ class RealtimeViz:
 # Main
 # ---------------------------------------------------------------------------
 
-def load_recording(cli):
-    """Load recording, same as run_kf_pf.load_recording."""
-    csv_path = os.path.abspath(cli.csv)
-    if not os.path.isfile(csv_path):
-        raise SystemExit('CSV not found: {}'.format(csv_path))
-    args = PhoneArgs()
-    args.csv_path = csv_path
-    args.test_sequences = [os.path.splitext(os.path.basename(csv_path))[0]]
-    if cli.mount_rpy is not None:
-        args.mount_rpy_deg = cli.mount_rpy
-        args.estimate_mount = False
-    dataset = load_phone_dataset(args)
-    name = dataset.datasets[0]
-    t, ang_gt, p_gt, v_gt, u = prepare_data(args, dataset, name, 0, to_numpy=True)
-    loaded = PhoneDataset.load(args.path_data_save, name)
-    if 'lla0' not in loaded:
-        raise SystemExit('Recording pickle has no lla0; the map start fix needs it.')
-    source = loaded
-    needs_gps = cli.gps or cli.gps_spawn
-    if 'att_age' not in source or (needs_gps and ('gps_accuracy' not in source or 'gps_age' not in source)):
-        from iphone_dataset import csv_to_mondict
-        source = csv_to_mondict(csv_path, name)
-    gps = None
-    if needs_gps:
-        gps = {key: np.asarray(source[key], dtype=np.float64).reshape(-1)
-               for key in ('gps_accuracy', 'gps_age')}
-    att_age = np.asarray(source['att_age'], dtype=np.float64).reshape(-1)
-    if len(att_age) != len(t):
-        raise SystemExit('att_age length {} != trajectory {}'.format(len(att_age), len(t)))
-    return name, t, ang_gt, p_gt, v_gt, u, np.asarray(loaded['lla0'], dtype=np.float64), gps, att_age
-
-
 def main():
     cli = parse_cli()
     name, t, ang_gt, p_gt, v_gt, u, lla0, gps, att_age = load_recording(cli)
@@ -323,12 +430,21 @@ def main():
 
     # ---- Init KF ----
     started = _time.time()
-    kf = StreamingIEKF(ang_gt[0], cov_lat=cli.fixed_cov[0], cov_up=cli.fixed_cov[1],
-                       zaru_std=cli.zaru_std, zupt_window_s=cli.zupt_window_s)
+    dt_med = _median_dt(t)
+    kf = StreamingIEKF(
+        ang_gt[0], cov_lat=cli.fixed_cov[0], cov_up=cli.fixed_cov[1],
+        zaru_std=cli.zaru_std, zupt_window_s=cli.zupt_window_s, dt=dt_med, n_samples=N,
+        zupt_hard=cli.zupt_hard, zupt_smooth=cli.zupt_smooth, shock_gyro_thresh=cli.shock_gyro_thresh,
+        tilt_gap_deg=cli.tilt_gap_deg, level_std_deg=cli.level_std_deg, game_rv_meas=cli.game_rv_meas,
+        ang_meas=ang_gt, shock_delay=cli.shock_delay)
 
     # ---- Init PF ----
     params = pf_vec.make_params('centreline', num_particles=cli.num_particles,
                                 seed=cli.seed, use_scale=cli.scale)
+    if cli.stop_speed is not None or cli.bias_bound is not None or cli.noise_speed is not None:
+        params.stop_speed_mps = cli.stop_speed
+        params.heading_bias_bound_rad = None if cli.bias_bound is None else math.radians(cli.bias_bound)
+        params.noise_speed_mps = cli.noise_speed
     particles, rng = init_road_particles(graph, init_xy, params)
     step_prm = copy.copy(params)
 
@@ -364,12 +480,31 @@ def main():
     last_b = 0
     disp_x, disp_y = 0.0, 0.0
 
+    # Sample 0 is the initial state. The detectors still see it so later windows line up with the batch mask.
+    kf.observe(u[0])
+    shock_delay = None
+    if cli.shock_delay:
+        if cli.shock_gyro_thresh is None:
+            raise SystemExit('--shock-delay needs --shock-gyro')
+        g_shock = float(np.linalg.norm(kf._iekf.g)) if kf._iekf.g is not None else 9.80655
+        pad_n = int(round(kf._iekf.shock_pad_s / dt_med))
+        shock_delay = DelayedShock(cli.shock_gyro_thresh, kf._iekf.shock_acc_thresh, pad_n, g_shock)
+        shock_delay.push(u[0])
+        shock_seen = 1
+
     # ---- Single interleaved loop: KF at 100 Hz, PF at 10 Hz ----
     for i in range(1, N):
         dt_i = float(t[i] - t[i - 1])
+        shock = None
+        if shock_delay is not None:
+            need = min(i + shock_delay.pad_n, N - 1)
+            while shock_seen <= need:
+                shock_delay.push(u[shock_seen])
+                shock_seen += 1
+            shock = shock_delay.flag(i)
 
         # --- KF step ---
-        v_i, p_i, stationary = kf.step(u[i], dt_i)
+        v_i, p_i, stationary = kf.step(u[i], dt_i, i, shock)
         v_all[i] = v_i
         p_all[i] = p_i
         zupt_mask[i] = stationary
@@ -465,9 +600,19 @@ def main():
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     out_dir = os.path.abspath(cli.out) if cli.out else os.path.join(repo, 'results', 'kf_pf_realtime')
     os.makedirs(out_dir, exist_ok=True)
-    tag = name + '_realtime_centreline'
+    tag = '{}_realtime_centreline_s{}'.format(name, cli.seed)
+    if cli.zupt_smooth is not None:
+        tag += '_zsm{:g}_{:g}'.format(cli.zupt_smooth[0], cli.zupt_smooth[1])
     if cli.scale:
         tag += '_scale'
+    if cli.stop_speed is not None:
+        tag += '_stop{:g}'.format(cli.stop_speed)
+    if cli.bias_bound is not None:
+        tag += '_bias{:g}'.format(cli.bias_bound)
+    if cli.shock_delay:
+        tag += '_sdelay'
+    if cli.noise_speed is not None:
+        tag += '_nspd{:g}'.format(cli.noise_speed)
     if cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
         tag += '_mag'
     if cli.gps_spawn:
@@ -484,7 +629,11 @@ def main():
         kf_heading_deg=kf_score.heading_deg, kf_speed_scale=kf_score.speed_scale,
         runtime_s=total_time,
         rate_hz=cli.rate_hz, zupt_window_s=cli.zupt_window_s, zaru_std=cli.zaru_std,
-        zupt_pct=zupt_pct,
+        zupt_pct=zupt_pct, zupt_hard=cli.zupt_hard, game_rv_meas=cli.game_rv_meas,
+        tilt_gap_deg=cli.tilt_gap_deg, level_std_deg=cli.level_std_deg,
+        shock_gyro=cli.shock_gyro_thresh, shock_delay=cli.shock_delay,
+        zupt_smooth=None if cli.zupt_smooth is None else [cli.zupt_smooth[0], cli.zupt_smooth[1]],
+        stop_speed=cli.stop_speed, bias_bound=cli.bias_bound, noise_speed=cli.noise_speed,
     )
     if cli.gps or cli.gps_spawn:
         result['gps_interval_s'] = pf_vec.GPS_INTERVAL_S
