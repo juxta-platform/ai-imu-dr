@@ -233,12 +233,24 @@ def _choose_exit(graph, node, arrival_edge, heading, rng, sigma=0.5):
 def step_road_particle(part, dt, vx, vy, graph, params, rng, mag=None, mag_yaw=math.nan,
                        att_age=math.inf):
     prm = params
+    stop_speed = getattr(prm, 'stop_speed_mps', None)
+    if stop_speed is not None and math.hypot(vx, vy) < stop_speed:
+        # Stopped or creeping: the velocity direction is noise, so the particle is held as it is.
+        part.place(graph)
+        part.blocked_ema += prm.blocked_ema_alpha * (0.0 - part.blocked_ema)
+        return
     k = 0.1 if prm.noise_per_s else 1.0
+    noise_speed = getattr(prm, 'noise_speed_mps', None)
+    # Heading drift scaled by speed: none when stopped, half at noise_speed_mps, full on open road.
+    g = 1.0 if noise_speed is None else math.hypot(vx, vy) / (math.hypot(vx, vy) + noise_speed)
     part.heading_rate = min(max(
         part.heading_rate
-        + _normal(rng, k * prm.heading_rate_walk_sigma_radps),
+        + _normal(rng, g * k * prm.heading_rate_walk_sigma_radps),
         -prm.heading_rate_bound_radps), prm.heading_rate_bound_radps)
-    part.heading_bias += part.heading_rate * dt + _normal(rng, k * prm.heading_walk_sigma_rad)
+    part.heading_bias += g * (part.heading_rate * dt + _normal(rng, k * prm.heading_walk_sigma_rad))
+    bias_bound = getattr(prm, 'heading_bias_bound_rad', None)
+    if bias_bound is not None:
+        part.heading_bias = min(max(part.heading_bias, -bias_bound), bias_bound)
     if prm.use_scale:
         part.vel_scale = min(max(part.vel_scale + _normal(rng, k * prm.scale_walk_sigma),
                                  prm.scale_bounds[0]), prm.scale_bounds[1])
