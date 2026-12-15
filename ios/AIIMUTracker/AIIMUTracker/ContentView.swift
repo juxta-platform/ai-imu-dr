@@ -170,14 +170,13 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } else if let url = tracker.recordingURL, tracker.recordedSamples > 0 {
-            ShareLink(item: url, preview: SharePreview(url.lastPathComponent)) {
-                Label("Share CSV", systemImage: "square.and.arrow.up")
-            }
-            .buttonStyle(.bordered)
-            Text(url.lastPathComponent)
-                .font(.caption2)
+            Label(url.lastPathComponent, systemImage: "doc.text")
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            Text("Saved to Files → On My iPhone → AIIMUTracker")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 
