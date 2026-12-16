@@ -35,7 +35,7 @@ def main():
 
     n = len(t)
     started = time.time()
-    kf = kalman.Kalman(ang[0, 0], ang[0, 1], ang[0, 2], kalman.median_dt(t), n)
+    kf = kalman.Kalman(ang[0, 0], ang[0, 1], ang[0, 2], kalman.median_dt(t))
     particles, rng = particle_filter.init_road_particles(graph, init_xy, cli.seed)
     base_walk = particle_filter.Walk()
     est = particle_filter.estimate_road(particles, (particles[0].x, particles[0].y))

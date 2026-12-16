@@ -240,7 +240,7 @@ class ShockTracker:
 class Kalman:
     """Streaming filter. ``observe`` takes sample 0; ``step`` takes every later sample."""
 
-    def __init__(self, roll, pitch, yaw, dt, n_samples):
+    def __init__(self, roll, pitch, yaw, dt):
         self.Rot = from_rpy(roll, pitch, yaw)
         self.v = np.zeros(3)
         self.p = np.zeros(3)
@@ -253,9 +253,8 @@ class Kalman:
         self._leveled = False
         self._prev_zupt = False
         g = float(np.linalg.norm(config.G))
-        n = n_samples
-        cap = min(max(round(config.ZUPT_WINDOW_S / dt), 1), n)
-        smooth_n = min(max(round(config.ZUPT_ACC_SMOOTH_S / dt), 1), n)
+        cap = max(round(config.ZUPT_WINDOW_S / dt), 1)
+        smooth_n = max(round(config.ZUPT_ACC_SMOOTH_S / dt), 1)
         self._zupt = ZUPTWindow(cap, smooth_n, g)
         self._shock = ShockTracker(round(config.SHOCK_PAD_S / dt), g)
 
