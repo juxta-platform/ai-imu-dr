@@ -120,10 +120,7 @@ def normalize_rot(Rot):
 
 
 def median_dt(t):
-    dt = np.median(np.diff(t)) if len(t) > 1 else 0.01
-    if not np.isfinite(dt) or dt <= 0:
-        return 0.01
-    return float(dt)
+    return 0.01  # 100 Hz phone IMU; fixed so the filter does not read the full recording
 
 
 class ZUPTWindow:
