@@ -2,7 +2,9 @@ import Foundation
 import simd
 
 // Centreline particle filter (src/pf/centreline_pf.py) at 10 Hz.
-// Continuous per-second noise and a speed-scale state. GPS weighting is
+// Continuous per-second noise and a speed-scale state. Below 0.5 m/s the
+// particle is held, and heading bias stays within ±30 deg. A magnetometer
+// heading older than 0.5 s is not a measurement. GPS weighting is
 // optional and matches --gps: after each minute, the first new fix, or
 // the held fix after 2 s with its radius widened by speed times age.
 // GPS spawn matches --gps_spawn: same weight, and when the accuracy circle
@@ -45,11 +47,11 @@ final class CentrelineFilter {
         position = estimate.point
     }
 
-    func step(graph: RoadGraph, vx: Double, vy: Double, dt: Double, gps: SIMD2<Double>?, accuracy: Double, arrival: Date?, useGPS: Bool, gpsSpawn: Bool, magYaw: Double, useMag: Bool) -> (position: SIMD2<Double>, gpsSpawned: Bool) {
+    func step(graph: RoadGraph, vx: Double, vy: Double, dt: Double, gps: SIMD2<Double>?, accuracy: Double, arrival: Date?, useGPS: Bool, gpsSpawn: Bool, magYaw: Double, useMag: Bool, attAge: Double) -> (position: SIMD2<Double>, gpsSpawned: Bool) {
         let scale = 0.1 * sqrt(dt / 0.01)
         let yaw = useMag && magYaw.isFinite ? magYaw : nil
         for index in particles.indices {
-            propagate(&particles[index], graph: graph, vx: vx, vy: vy, dt: dt, scale: scale, magYaw: yaw)
+            propagate(&particles[index], graph: graph, vx: vx, vy: vy, dt: dt, scale: scale, magYaw: yaw, attAge: attAge)
         }
         time += dt
         var gpsSpawned = false
@@ -95,11 +97,18 @@ final class CentrelineFilter {
         position = estimate.point
     }
 
-    private func propagate(_ part: inout RoadParticle, graph: RoadGraph, vx: Double, vy: Double, dt: Double, scale: Double, magYaw: Double?) {
+    private func propagate(_ part: inout RoadParticle, graph: RoadGraph, vx: Double, vy: Double, dt: Double, scale: Double, magYaw: Double?, attAge: Double) {
+        if hypot(vx, vy) < 0.5 {
+            place(&part, on: graph)
+            part.blockedEma += 0.15 * (0 - part.blockedEma)
+            return
+        }
         part.headingRate = min(max(
             part.headingRate + rng.normal(scale * 0.0004),
             -0.035), 0.035)
         part.headingBias += part.headingRate * dt + rng.normal(scale * 0.004)
+        let biasBound = 30.0 * .pi / 180
+        part.headingBias = min(max(part.headingBias, -biasBound), biasBound)
         part.velScale = min(max(part.velScale + rng.normal(scale * 0.012), 0.5), 2)
 
         let sinBias = sin(part.headingBias)
@@ -126,7 +135,7 @@ final class CentrelineFilter {
         let road = atan2(tangent.ty, tangent.tx)
         let err = wrapAngle(heading - road)
         part.logW -= 0.4 * err * err * dt
-        if let magYaw { weighMag(&part, heading: heading, road: road, speed: speed, magYaw: magYaw, dt: dt) }
+        if let magYaw { weighMag(&part, heading: heading, road: road, speed: speed, magYaw: magYaw, dt: dt, attAge: attAge) }
         part.blockedEma += 0.15 * (abs(err) / .pi - part.blockedEma)
         var remaining = speed * part.velScale * dt
 
@@ -153,8 +162,8 @@ final class CentrelineFilter {
         place(&part, on: graph)
     }
 
-    private func weighMag(_ part: inout RoadParticle, heading: Double, road: Double, speed: Double, magYaw: Double, dt: Double) {
-        if speed < 3 || !magYaw.isFinite { return }
+    private func weighMag(_ part: inout RoadParticle, heading: Double, road: Double, speed: Double, magYaw: Double, dt: Double, attAge: Double) {
+        if speed < 3 || !magYaw.isFinite || attAge > 0.5 { return }
         if part.magOffset == nil {
             part.magOffset = wrapAngle(heading - magYaw)
         }

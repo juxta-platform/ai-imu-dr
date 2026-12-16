@@ -4,6 +4,10 @@ import simd
 // KITTIParameters covariances used by main_iphone.py. Measurement noise is the
 // constant lateral/up pair. There is no learned covariance network.
 //
+// The live step matches the real-time filter: a smoothed stop detector, a hard
+// stop, phone roll and pitch when the tilt gap exceeds 5 deg, a level update
+// at the start of each stop, and a causal jolt skip.
+//
 // State layout matches the numpy filter: rotation, velocity, position,
 // gyro bias, accelerometer bias, car-to-IMU rotation, car-to-IMU translation.
 // Navigation frame is ENU, z up. The car frame is x forward, y left, z up.
@@ -80,6 +84,10 @@ struct IEKF {
     var P: Mat
     var stepIndex = 0
     var zuptWindow = ZUPTWindow()
+    var shock = ShockTracker()
+    var shockRot: Mat?
+    var leveled = false
+    var prevZupt = false
     var stationary = false
 
     static let g = SIMD3<Double>(0, 0, -9.80655)
@@ -89,6 +97,13 @@ struct IEKF {
     static let zuptCov = 1e-2
     // During a stop, the gyro reading is the gyro bias. 0.03 rad/s matches the current default.
     static let zaruStd = 0.03
+    // Phone roll/pitch, every 10th sample, and only when it disagrees by more than 5 deg.
+    static let gameRvEvery = 10
+    static let gameRvStdDeg = 2.0
+    static let tiltGapDeg = 5.0
+    // Car frame measured level at the first sample of each stop.
+    static let levelStdDeg = 5.0
+    static let levelP0Deg = 5.0
 
     static let Q: Mat = {
         let diagonal: [Double] = [
@@ -117,17 +132,46 @@ struct IEKF {
         for i in 18..<21 { P[i, i] = 1e-2 }
     }
 
-    mutating func step(gyro: SIMD3<Double>, specificForce: SIMD3<Double>, dt: Double) {
+    // Sample 0 feeds the detectors only. The first Kalman step is sample 1.
+    mutating func observe(gyro: SIMD3<Double>, specificForce: SIMD3<Double>) {
+        stationary = zuptWindow.push(gyroNorm: simd_length(gyro), specificForce: specificForce)
+        _ = shock.push(gyro: gyro, specificForce: specificForce)
+        prevZupt = stationary
+    }
+
+    mutating func step(gyro: SIMD3<Double>, specificForce: SIMD3<Double>, dt: Double, roll: Double, pitch: Double) {
+        let rotBefore = Rot
         propagate(gyro: gyro, specificForce: specificForce, dt: dt)
         stationary = zuptWindow.push(gyroNorm: simd_length(gyro), specificForce: specificForce)
-        update(gyro: gyro, stationary: stationary)
+        let jolted = shock.push(gyro: gyro, specificForce: specificForce)
         stepIndex += 1
+        if jolted {
+            if shockRot == nil { shockRot = rotBefore }
+            prevZupt = stationary
+            return
+        }
+        if let saved = shockRot {
+            let dR = Rot.transposed() * saved
+            let cosine = min(max((trace3(dR) - 1) / 2, -1), 1)
+            inflateMount(acos(cosine))
+            shockRot = nil
+        }
+        if stationary && (!leveled || !prevZupt) {
+            if !leveled {
+                inflateMount(Self.levelP0Deg * .pi / 180)
+                leveled = true
+            }
+            levelUpdate()
+        }
+        update(gyro: gyro, stationary: stationary, roll: roll, pitch: pitch)
+        if stationary { hardStop() }
         if stepIndex % 100 == 0 {
             Rot = nearestRotation(Rot)
         }
         if stepIndex % 1000 == 0 {
             RotCI = nearestRotation(RotCI)
         }
+        prevZupt = stationary
     }
 
     mutating func propagate(gyro: SIMD3<Double>, specificForce: SIMD3<Double>, dt: Double) {
@@ -168,7 +212,7 @@ struct IEKF {
         return Phi * (P + GQGt) * Phi.transposed()
     }
 
-    mutating func update(gyro: SIMD3<Double>, stationary: Bool) {
+    mutating func update(gyro: SIMD3<Double>, stationary: Bool, roll: Double, pitch: Double) {
         let rotBody = Rot * RotCI
         let vImu = Rot.transposed() * v
         let omega = gyro - bOmega
@@ -187,7 +231,7 @@ struct IEKF {
             H[3, 9] = 1
             H[4, 10] = 1
             H[5, 11] = 1
-            let r = Mat(6, 1, [-vBody.x, -vBody.y, -vBody.z, omega.x, omega.y, omega.z])
+            var r = Mat(6, 1, [-vBody.x, -vBody.y, -vBody.z, omega.x, omega.y, omega.z])
             var R = Mat(6, 6)
             R[0, 0] = Self.zuptCov
             R[1, 1] = Self.zuptCov
@@ -196,6 +240,7 @@ struct IEKF {
             R[3, 3] = zaruVar
             R[4, 4] = zaruVar
             R[5, 5] = zaruVar
+            appendGameRv(roll: roll, pitch: pitch, H: &H, r: &r, R: &R)
             stateAndCovUpdate(H: H, r: r, R: R)
         } else {
             var H = Mat(2, 21)
@@ -203,12 +248,65 @@ struct IEKF {
             blitRows(HvImu, startRow: 1, rowCount: 2, into: &H, row: 0, col: 15)
             blitRows(Htci, startRow: 1, rowCount: 2, into: &H, row: 0, col: 9)
             blitRows(-Omega, startRow: 1, rowCount: 2, into: &H, row: 0, col: 18)
-            let r = Mat(2, 1, [-vBody.y, -vBody.z])
+            var r = Mat(2, 1, [-vBody.y, -vBody.z])
             var R = Mat(2, 2)
             R[0, 0] = Self.covLat
             R[1, 1] = Self.covUp
+            appendGameRv(roll: roll, pitch: pitch, H: &H, r: &r, R: &R)
             stateAndCovUpdate(H: H, r: r, R: R)
         }
+    }
+
+    mutating func appendGameRv(roll: Double, pitch: Double, H: inout Mat, r: inout Mat, R: inout Mat) {
+        if stepIndex % Self.gameRvEvery != 0 { return }
+        let yaw = toRPY(Rot).yaw
+        let xi = so3Log(fromRPY(roll: roll, pitch: pitch, yaw: yaw) * Rot.transposed())
+        if simd_length(SIMD2(xi.x, xi.y)) * 180 / .pi < Self.tiltGapDeg { return }
+        var hAtt = Mat(2, 21)
+        hAtt[0, 0] = 1
+        hAtt[1, 1] = 1
+        let variance = (Self.gameRvStdDeg * .pi / 180) * (Self.gameRvStdDeg * .pi / 180)
+        var noise = Mat(2, 2)
+        noise[0, 0] = variance
+        noise[1, 1] = variance
+        H = vstack(H, hAtt)
+        r = vstack(r, Mat(2, 1, [xi.x, xi.y]))
+        R = blockDiag(R, noise)
+    }
+
+    mutating func levelUpdate() {
+        let rotBody = Rot * RotCI
+        let xi = so3Log(fromRPY(roll: 0, pitch: 0, yaw: toRPY(rotBody).yaw) * rotBody.transposed())
+        var H = Mat(2, 21)
+        H[0, 0] = 1
+        H[1, 1] = 1
+        for col in 0..<3 {
+            H[0, 15 + col] = Rot[0, col]
+            H[1, 15 + col] = Rot[1, col]
+        }
+        var R = Mat(2, 2)
+        let variance = (Self.levelStdDeg * .pi / 180) * (Self.levelStdDeg * .pi / 180)
+        R[0, 0] = variance
+        R[1, 1] = variance
+        stateAndCovUpdate(H: H, r: Mat(2, 1, [xi.x, xi.y]), R: R)
+    }
+
+    mutating func hardStop() {
+        v = .zero
+        for i in 0..<21 {
+            for j in 3..<6 {
+                P[i, j] = 0
+                P[j, i] = 0
+            }
+        }
+        for i in 3..<6 { P[i, i] = Self.zuptCov }
+    }
+
+    mutating func inflateMount(_ stdRad: Double) {
+        let variance = stdRad * stdRad
+        P[15, 15] += variance
+        P[16, 16] += variance
+        P[17, 17] += variance
     }
 
     mutating func stateAndCovUpdate(H: Mat, r: Mat, R: Mat) {
@@ -242,35 +340,82 @@ struct IEKF {
     }
 }
 
+struct ShockTracker {
+    // True from the first sample over threshold until 0.1 s after the last. The samples
+    // before the jolt are not flagged.
+    private var remain = 0
+    private let gyroThresh = 1.5
+    private let accThresh = 8.0
+    private let padN = 10
+
+    mutating func push(gyro: SIMD3<Double>, specificForce: SIMD3<Double>) -> Bool {
+        let g = simd_length(IEKF.g)
+        let hit = simd_length(gyro) > gyroThresh || abs(simd_length(specificForce) - g) > accThresh
+        if hit {
+            remain = padN
+            return true
+        }
+        if remain > 0 {
+            remain -= 1
+            return true
+        }
+        return false
+    }
+}
+
 struct ZUPTWindow {
     private var gyro = [Double]()
     private var ax = [Double]()
     private var ay = [Double]()
     private var az = [Double]()
-    // 2 s at the 100 Hz sample rate used by the phone. Matches --zupt-window 2.
+    private var smoothX = [Double]()
+    private var smoothY = [Double]()
+    private var smoothZ = [Double]()
+    // 2 s variance window, after a 0.2 s accelerometer average, at 100 Hz.
     private let capacity = 200
+    private let smoothN = 20
+    private let accStdThresh = 0.03
 
     mutating func push(gyroNorm: Double, specificForce: SIMD3<Double>) -> Bool {
+        smoothX.append(specificForce.x)
+        smoothY.append(specificForce.y)
+        smoothZ.append(specificForce.z)
+        if smoothX.count < smoothN { return false }
+        if smoothX.count > smoothN {
+            smoothX.removeFirst()
+            smoothY.removeFirst()
+            smoothZ.removeFirst()
+        }
+        let n = Double(smoothN)
+        return pushWindow(
+            gyroNorm: gyroNorm,
+            ax: smoothX.reduce(0, +) / n,
+            ay: smoothY.reduce(0, +) / n,
+            az: smoothZ.reduce(0, +) / n
+        )
+    }
+
+    private mutating func pushWindow(gyroNorm: Double, ax: Double, ay: Double, az: Double) -> Bool {
         if gyro.count == capacity {
             gyro.removeFirst()
-            ax.removeFirst()
-            ay.removeFirst()
-            az.removeFirst()
+            self.ax.removeFirst()
+            self.ay.removeFirst()
+            self.az.removeFirst()
         }
         gyro.append(gyroNorm)
-        ax.append(specificForce.x)
-        ay.append(specificForce.y)
-        az.append(specificForce.z)
+        self.ax.append(ax)
+        self.ay.append(ay)
+        self.az.append(az)
         guard gyro.count == capacity else { return false }
         let gyroMean = gyro.reduce(0, +) / Double(capacity)
-        let accelStd = max(populationStd(ax), populationStd(ay), populationStd(az))
+        let accelStd = max(populationStd(self.ax), populationStd(self.ay), populationStd(self.az))
         var meanNorm = 0.0
         for i in 0..<capacity {
-            meanNorm += simd_length(SIMD3(ax[i], ay[i], az[i]))
+            meanNorm += simd_length(SIMD3(self.ax[i], self.ay[i], self.az[i]))
         }
         meanNorm /= Double(capacity)
         let gravityError = abs(meanNorm - simd_length(IEKF.g))
-        return gyroMean < 0.02 && accelStd < 0.10 && gravityError < 0.5
+        return gyroMean < 0.02 && accelStd < accStdThresh && gravityError < 0.5
     }
 }
 
@@ -326,6 +471,82 @@ func blitRows(_ src: Mat, startRow: Int, rowCount: Int, into dst: inout Mat, row
             dst[row + i, col + j] = src[startRow + i, j]
         }
     }
+}
+
+func rotx(_ t: Double) -> Mat {
+    let c = cos(t)
+    let s = sin(t)
+    return Mat(3, 3, [1, 0, 0, 0, c, -s, 0, s, c])
+}
+
+func roty(_ t: Double) -> Mat {
+    let c = cos(t)
+    let s = sin(t)
+    return Mat(3, 3, [c, 0, s, 0, 1, 0, -s, 0, c])
+}
+
+func rotz(_ t: Double) -> Mat {
+    let c = cos(t)
+    let s = sin(t)
+    return Mat(3, 3, [c, -s, 0, s, c, 0, 0, 0, 1])
+}
+
+func fromRPY(roll: Double, pitch: Double, yaw: Double) -> Mat {
+    rotz(yaw) * roty(pitch) * rotx(roll)
+}
+
+func toRPY(_ rot: Mat) -> (roll: Double, pitch: Double, yaw: Double) {
+    let pitch = atan2(-rot[2, 0], (rot[0, 0] * rot[0, 0] + rot[1, 0] * rot[1, 0]).squareRoot())
+    if isClose(pitch, .pi / 2) {
+        return (atan2(rot[0, 1], rot[1, 1]), pitch, 0)
+    }
+    if isClose(pitch, -.pi / 2) {
+        return (-atan2(rot[0, 1], rot[1, 1]), pitch, 0)
+    }
+    let sec = 1 / cos(pitch)
+    return (
+        atan2(rot[2, 1] * sec, rot[2, 2] * sec),
+        pitch,
+        atan2(rot[1, 0] * sec, rot[0, 0] * sec)
+    )
+}
+
+func so3Log(_ dR: Mat) -> SIMD3<Double> {
+    SIMD3(
+        0.5 * (dR[2, 1] - dR[1, 2]),
+        0.5 * (dR[0, 2] - dR[2, 0]),
+        0.5 * (dR[1, 0] - dR[0, 1])
+    )
+}
+
+func trace3(_ m: Mat) -> Double {
+    m[0, 0] + m[1, 1] + m[2, 2]
+}
+
+func isClose(_ a: Double, _ b: Double) -> Bool {
+    abs(a - b) <= 1e-8 + 1e-5 * abs(b)
+}
+
+func vstack(_ top: Mat, _ bottom: Mat) -> Mat {
+    var m = Mat(top.rows + bottom.rows, top.cols)
+    for i in 0..<top.rows {
+        for j in 0..<top.cols { m[i, j] = top[i, j] }
+    }
+    for i in 0..<bottom.rows {
+        for j in 0..<bottom.cols { m[top.rows + i, j] = bottom[i, j] }
+    }
+    return m
+}
+
+func blockDiag(_ a: Mat, _ b: Mat) -> Mat {
+    var m = Mat(a.rows + b.rows, a.cols + b.cols)
+    for i in 0..<a.rows {
+        for j in 0..<a.cols { m[i, j] = a[i, j] }
+    }
+    for i in 0..<b.rows {
+        for j in 0..<b.cols { m[a.rows + i, a.cols + j] = b[i, j] }
+    }
+    return m
 }
 
 func skew(_ x: SIMD3<Double>) -> Mat {

@@ -99,6 +99,7 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
     private var gpsSpawn = false
     private var magWeight = false
     private var magYaw = Double.nan
+    private var lastAttitudeTime: TimeInterval?
     private var gpsAccuracy = -1.0
     private var gpsStamp = Date.distantPast
     private var lastRoadENU: SIMD2<Double>?
@@ -417,14 +418,10 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         let specificForce = phoneToCar * phoneForce
 
         if filter == nil {
-            let attitude = sample.attitude.rotationMatrix
-            let deviceFromReference = Mat(3, 3, [
-                attitude.m11, attitude.m12, attitude.m13,
-                attitude.m21, attitude.m22, attitude.m23,
-                attitude.m31, attitude.m32, attitude.m33
-            ])
-            let rotation = carToEnu(deviceFromReference: deviceFromReference, phoneToCar: phoneToCar)
-            filter = IEKF(carToEnu: rotation)
+            let rotation = carRotation(sample)
+            var created = IEKF(carToEnu: rotation)
+            created.observe(gyro: gyro, specificForce: specificForce)
+            filter = created
             lastTimestamp = sample.timestamp
             lastPosition = .zero
             sampleCount = 0
@@ -441,7 +438,8 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         let dt = sample.timestamp - (lastTimestamp ?? sample.timestamp)
         lastTimestamp = sample.timestamp
         guard dt > 0, dt < 0.05, var iekf = filter else { return IngestOutput() }
-        iekf.step(gyro: gyro, specificForce: specificForce, dt: dt)
+        let rpy = toRPY(carRotation(sample))
+        iekf.step(gyro: gyro, specificForce: specificForce, dt: dt, roll: rpy.roll, pitch: rpy.pitch)
         filter = iekf
 
         let step = iekf.p - lastPosition
@@ -484,10 +482,12 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
                 let vx = pfDisp.x / pfClock
                 let vy = pfDisp.y / pfClock
                 let fix = heldGpsLocked()
+                let attAge = lastAttitudeTime.map { sample.timestamp - $0 } ?? .infinity
                 let stepped = filterPF.step(
                     graph: graph, vx: vx, vy: vy, dt: pfClock,
                     gps: fix?.xy, accuracy: fix?.accuracy ?? .nan, arrival: fix?.stamp,
-                    useGPS: gpsWeight, gpsSpawn: gpsSpawn, magYaw: magYaw, useMag: magWeight
+                    useGPS: gpsWeight, gpsSpawn: gpsSpawn, magYaw: magYaw, useMag: magWeight,
+                    attAge: attAge
                 )
                 roadPoint = stepped.position
                 if stepped.gpsSpawned { gpsSpawned = true }
@@ -620,6 +620,17 @@ final class MotionTracker: NSObject, ObservableObject, CLLocationManagerDelegate
         ])
         let phoneToEnu = nwuToEnu * deviceFromReference.transposed()
         magYaw = atan2(phoneToEnu[1, 0], phoneToEnu[0, 0]) - declination
+        if northUp { lastAttitudeTime = sample.timestamp }
+    }
+
+    private func carRotation(_ sample: CMDeviceMotion) -> Mat {
+        let attitude = sample.attitude.rotationMatrix
+        let deviceFromReference = Mat(3, 3, [
+            attitude.m11, attitude.m12, attitude.m13,
+            attitude.m21, attitude.m22, attitude.m23,
+            attitude.m31, attitude.m32, attitude.m33
+        ])
+        return carToEnu(deviceFromReference: deviceFromReference, phoneToCar: phoneToCar)
     }
 
     private func truePlanar(_ east: Double, _ north: Double) -> SIMD2<Double> {
