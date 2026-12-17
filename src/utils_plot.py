@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from itertools import chain
 from utils import *
+from utils_numpy_filter import NUMPYIEKF
 from utils_torch_filter import TORCHIEKF
 
 def results_filter(args, dataset):
@@ -294,6 +295,24 @@ def _zupt_mask(dataset, dataset_name, n):
     return out
 
 
+def _shade_no_reverse(ax, t, nr, n):
+    """Reverse blocked (red) and the stops that allow a direction change again."""
+    nr_clamp = nr.get('nr_clamp')
+    if nr_clamp is not None:
+        for k, (s, e) in enumerate(_mask_spans(np.asarray(nr_clamp, dtype=bool)[:n])):
+            ax.axvspan(t[s], t[min(e + 1, n - 1)], color='#E53935', alpha=0.6, linewidth=0,
+                       zorder=1, label='reverse without a stop: forward speed set to 0'
+                       if k == 0 else None)
+    nr_clear = nr.get('nr_clear')
+    if nr_clear is not None:
+        clear = np.asarray(nr_clear)[:n]
+        for code, color, label in [(2, '#7E57C2', 'stop detected: ZUPT'),
+                                   (1, '#EF6C00', 'stop detected: speed < 0.5 m/s for 2 s')]:
+            for k, i in enumerate(np.flatnonzero(clear == code)):
+                ax.axvline(t[i], color=color, linestyle='--', linewidth=1.2, zorder=2,
+                           label=label if k == 0 else None)
+
+
 def _mark_both_paths(ax, p_gt, p, i0, i1, **kwargs):
     """One stop marker on the GPS path and the same instant on the KF path."""
     ax.scatter(p_gt[i0:i1 + 1, 0].mean(), p_gt[i0:i1 + 1, 1].mean(), **kwargs)
@@ -406,11 +425,76 @@ def plot_stationary_periods(args, dataset, speed_thresh=0.5, speed_factor=1.5):
         ax2.grid()
         fig2.tight_layout()
 
+        # Body-frame forward speed is the component the no-reverse rule watches.
+        x_car = np.einsum('nij,njk->nik', Rot, Rot_c_i)[:n, :, 0]
+        v_fwd = np.einsum('ni,ni->n', x_car, v[:n])
+        ang = ang_gt[:n].cpu().numpy() if hasattr(ang_gt, 'cpu') else np.asarray(ang_gt[:n])
+        Rot_gt = np.stack([TORCHIEKF.from_rpy(
+            torch.tensor(a[0]), torch.tensor(a[1]), torch.tensor(a[2])).numpy() for a in ang])
+        v_fwd_gt = np.einsum('ni,ni->n', Rot_gt[:, :, 0], v_gt[:n])
+        nr = dataset.load(os.path.join(dataset.path_results, dataset_name + "_filter.p"))
+        fig3, ax3 = plt.subplots(figsize=(20, 7))
+        _shade_no_reverse(ax3, t[:n], nr, n)
+        ax3.plot(t[:n], v_fwd_gt, color='C0', label=r'GPS forward speed $v^x_{\mathrm{car}}$')
+        ax3.plot(t[:n], v_fwd, color='C1', label=r'KF forward speed $\hat{v}^x_{\mathrm{car}}$')
+        ax3.axhline(0, color='k', linewidth=0.6)
+        ax3.set(xlabel='time (s)', ylabel='m/s',
+                title='{}: KF speed may only change sign after a stop'.format(dataset_name))
+        ax3.grid()
+        ax3.legend(loc='upper right')
+        fig3.tight_layout()
+
         folder_path = os.path.join(args.path_results, dataset_name)
         create_folder(folder_path)
         fig.savefig(os.path.join(folder_path, "stationary_periods.png"))
         fig2.savefig(os.path.join(folder_path, "stationary_trajectory.png"))
+        fig3.savefig(os.path.join(folder_path, "stationary_velocity_reverse.png"))
         print('  stationary: {:.1f}% of samples, {} segments'.format(
             100.0 * stationary.mean(), len(segments)))
+
+
+def plot_car_to_imu(args, dataset):
+    """Car-to-IMU rotation Rot_c_i and lever arm t_c_i over the full trajectory."""
+    for i in range(0, len(dataset.datasets)):
+        plt.close('all')
+        dataset_name = dataset.dataset_name(i)
+        if not os.path.exists(os.path.join(dataset.path_results, dataset_name + "_filter.p")):
+            continue
+        _Rot, _v, _p, _b_omega, _b_acc, Rot_c_i, t_c_i, _measurements_covs = dataset.get_estimates(
+            dataset_name)
+        t, _ang_gt, _p_gt, _v_gt, _u = dataset.get_data(dataset_name)
+        t = (t - t[0]).cpu().numpy()
+        Rot_c_i = np.asarray(Rot_c_i)
+        t_c_i = np.asarray(t_c_i)
+        n = min(len(t), len(Rot_c_i), len(t_c_i))
+        t = t[:n]
+        Rot_c_i = Rot_c_i[:n]
+        t_c_i = t_c_i[:n]
+        rpy_deg = np.rad2deg([NUMPYIEKF.to_rpy(R) for R in Rot_c_i])
+
+        fig, axs = plt.subplots(2, 1, sharex=True, figsize=(20, 8))
+        axs[0].plot(t, rpy_deg[:, 0], label='roll')
+        axs[0].plot(t, rpy_deg[:, 1], label='pitch')
+        axs[0].plot(t, rpy_deg[:, 2], label='yaw')
+        axs[0].set(ylabel='deg', title='{}: car-to-IMU orientation'.format(dataset_name))
+        axs[0].grid()
+        axs[0].legend(loc='upper right')
+        axs[1].plot(t, t_c_i[:, 0], label=r'$t_{c}^{i,x}$ forward')
+        axs[1].plot(t, t_c_i[:, 1], label=r'$t_{c}^{i,y}$ left')
+        axs[1].plot(t, t_c_i[:, 2], label=r'$t_{c}^{i,z}$ up')
+        axs[1].set(xlabel='time (s)', ylabel='m', title='car-to-IMU lever arm')
+        axs[1].grid()
+        axs[1].legend(loc='upper right')
+        fig.tight_layout()
+
+        folder_path = os.path.join(args.path_results, dataset_name)
+        create_folder(folder_path)
+        fig.savefig(os.path.join(folder_path, "car_to_imu.png"))
+        print('  car-to-IMU rpy (deg) start {}  end {}'.format(
+            np.array2string(rpy_deg[0], precision=2),
+            np.array2string(rpy_deg[-1], precision=2)))
+        print('  car-to-IMU t (m) start {}  end {}'.format(
+            np.array2string(t_c_i[0], precision=3),
+            np.array2string(t_c_i[-1], precision=3)))
 
 

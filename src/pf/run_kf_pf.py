@@ -55,6 +55,11 @@ def parse_cli():
     kf.add_argument('--zupt-window', type=float, default=2.0, dest='zupt_window_s', help='Seconds. 2 matches the earlier-pick rows; 1 is the original filter.')
     kf.add_argument('--zaru-std', type=float, default=0.03, help='rad/s during stops. 0.03 matches the earlier-pick rows.')
     kf.add_argument('--no-zaru', action='store_true', help='Turn ZARU off (original Kalman filter).')
+    kf.add_argument('--zupt-hard', action='store_true', help='Hard clamp: force v=0 and reset velocity covariance during ZUPT.')
+    kf.add_argument('--tilt-gap', type=float, default=None, dest='tilt_gap_deg', help='With --game-rv-meas: use the phone tilt only when it differs from the filter by more than this, deg.')
+    kf.add_argument('--level-stops', type=float, default=None, dest='level_std_deg', help='At the start of every stop, measure the car frame as level with this noise (deg). Learns the mount roll and pitch.')
+    kf.add_argument('--shock-gyro', type=float, default=None, dest='shock_gyro_thresh', help='Skip updates during IMU bursts above this gyro norm (rad/s), then re-learn the car-to-IMU rotation.')
+    kf.add_argument('--zupt-smooth', nargs=2, type=float, default=None, metavar=('SECONDS', 'ACC_STD'), help='Stop detector: average the accelerometer over SECONDS before its variation test and use ACC_STD (m/s^2) as that threshold, so engine idle counts as a stop. The filter still integrates the raw IMU. Off by default.')
     kf.add_argument('--no-zupt', action='store_true')
     reverse = kf.add_mutually_exclusive_group()
     reverse.add_argument('--no-reverse', action='store_true', help='Inside the update, forward speed cannot change sign without a stop.')
@@ -80,6 +85,9 @@ def parse_cli():
     pf.add_argument('--seed', type=int, default=0)
     pf.add_argument('--scale', action='store_true', help='Speed-scale state (centreline).')
     pf.add_argument('--turn-jump', action='store_true', help='Turn jump (centreline).')
+    pf.add_argument('--stop-speed', type=float, default=None, metavar='MPS', help='Centreline: below this Kalman speed, hold every particle (no move, no heading weight, no heading-bias or scale walk). Off by default.')
+    pf.add_argument('--bias-bound', type=float, default=None, metavar='DEG', help='Centreline: limit each particle heading bias to +/- this many degrees. Off by default.')
+    pf.add_argument('--noise-speed', type=float, default=None, metavar='MPS', help='Centreline: scale the change of each particle heading bias (its drift rate and random walk) by speed / (speed + MPS): zero when stopped, half at this speed. Off by default.')
     pf.add_argument('--mag-road-weight', type=float, default=None)
     pf.add_argument('--mag-bias-weight', type=float, default=None)
     pf.add_argument('--start-align', action='store_true', help='Rotate the Kalman velocity by the GPS start-alignment angle.')
@@ -134,6 +142,12 @@ def run_kalman(cli, t, u, v_gt, p_gt, ang_gt):
     iekf.no_reverse_outside = cli.no_reverse_outside
     iekf.zupt_window_s = cli.zupt_window_s
     iekf.zaru_std = None if cli.no_zaru else cli.zaru_std
+    iekf.zupt_hard = cli.zupt_hard
+    if cli.zupt_smooth is not None:
+        iekf.zupt_acc_smooth_s, iekf.zupt_acc_std_thresh = cli.zupt_smooth
+    iekf.shock_gyro_thresh = cli.shock_gyro_thresh
+    iekf.game_rv_gap_deg = cli.tilt_gap_deg
+    iekf.level_std_deg = cli.level_std_deg
     iekf.zupt_gate_chi2 = cli.zupt_gate_chi2
     iekf.use_game_rv = cli.use_game_rv
     iekf.game_rv_input = cli.game_rv_input
@@ -205,6 +219,12 @@ def run_particles(cli, t, v, p_gt, lla0, ang_gt, meta, gps, att_age):
     else:
         mode = 'slide'
     params = pf_vec.make_params(mode, num_particles=cli.num_particles, seed=cli.seed, use_scale=cli.scale)
+    if cli.stop_speed is not None or cli.bias_bound is not None or cli.noise_speed is not None:
+        if mode != 'centreline':
+            raise SystemExit('--stop-speed, --bias-bound and --noise-speed need --centreline')
+        params.stop_speed_mps = cli.stop_speed
+        params.heading_bias_bound_rad = None if cli.bias_bound is None else math.radians(cli.bias_bound)
+        params.noise_speed_mps = cli.noise_speed
     step = dict(rate_hz=cli.rate_hz, continuous_noise=not cli.no_continuous_noise)
     if cli.gps_spawn and mode != 'centreline':
         raise SystemExit('--gps_spawn needs --centreline')
@@ -247,6 +267,8 @@ def _result_tag(name, mode, cli, rot_deg):
     else:
         tag += '_zupt{:g}'.format(cli.zupt_window_s)
         tag += '_nozaru' if cli.no_zaru else '_zaru{:g}'.format(cli.zaru_std)
+        if cli.zupt_smooth is not None:
+            tag += '_zsm{:g}_{:g}'.format(*cli.zupt_smooth)
     tag += '_cov{:g}_{:g}'.format(cli.fixed_cov[0], cli.fixed_cov[1])
     if cli.no_reverse:
         tag += '_norev'
@@ -258,6 +280,12 @@ def _result_tag(name, mode, cli, rot_deg):
         tag += '_scale'
     if cli.turn_jump:
         tag += '_turn'
+    if cli.stop_speed is not None:
+        tag += '_stop{:g}'.format(cli.stop_speed)
+    if cli.bias_bound is not None:
+        tag += '_bias{:g}'.format(cli.bias_bound)
+    if cli.noise_speed is not None:
+        tag += '_nspd{:g}'.format(cli.noise_speed)
     if cli.mag_road_weight is not None or cli.mag_bias_weight is not None:
         tag += '_mag'
     if rot_deg is not None:

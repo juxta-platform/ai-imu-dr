@@ -443,6 +443,10 @@ def test_filter(args, dataset):
         iekf.zupt_window_s = args.zupt_window_s
     if getattr(args, "zaru_std", None) is not None:
         iekf.zaru_std = args.zaru_std
+    iekf.zupt_hard = getattr(args, "zupt_hard", False)
+    iekf.shock_gyro_thresh = getattr(args, "shock_gyro_thresh", None)
+    iekf.game_rv_gap_deg = getattr(args, "game_rv_gap_deg", None)
+    iekf.level_std_deg = getattr(args, "level_std_deg", None)
     if getattr(args, "zupt_gate_chi2", None) is not None:
         iekf.zupt_gate_chi2 = args.zupt_gate_chi2
 

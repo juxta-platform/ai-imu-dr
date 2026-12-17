@@ -49,12 +49,23 @@ class NUMPYIEKF:
         self.zupt_window_s = 1.0
         self.zupt_gyro_thresh = 0.02  # rad/s, mean gyro norm over the window
         self.zupt_acc_std_thresh = 0.10  # m/s^2, max per-axis accel std over the window
+        self.zupt_acc_smooth_s = None  # s, trailing average of the accel inside the stop detector only (removes idle buzz)
         self.zupt_gravity_tol = 0.5  # m/s^2, |mean specific-force| vs gravity
         self.zupt_cov = 1e-2  # (m/s)^2
         self.zupt_mask = None
         # Zero angular-rate update: during ZUPT, the gyro reading = gyro bias + noise.
         # Off by default.  Set to e.g. 0.02 (rad/s) to enable.
         self.zaru_std = None
+        self.zupt_hard = False  # hard clamp: v=0 and P_v=zupt_cov during ZUPT
+        # Shock handling: no measurement update during an IMU burst, then loosen Rot_c_i. None = off.
+        self.shock_gyro_thresh = None  # rad/s, gyro norm
+        self.shock_acc_thresh = 8.0  # m/s^2, |specific force| minus gravity
+        self.shock_pad_s = 0.1  # s added on both sides of a burst
+        self.shock_inflate = 1.0  # Rot_c_i std added after a burst = this x net rotation in the burst
+        self.shock_mask = None
+        # Level-at-stop: at the start of every stop the car frame Rot.Rot_c_i is measured as level. None = off.
+        self.level_std_deg = None  # deg, road slope allowed at a stop
+        self.level_p0_deg = 5.0  # deg, Rot_c_i std added before the first level update
         # Skip a ZUPT sample when its innovation d^2/dof exceeds this threshold.
         self.zupt_gate_chi2 = None
         self.n_zupt_gated = 0
@@ -70,7 +81,11 @@ class NUMPYIEKF:
         self.game_rv_meas = False
         self.game_rv_std_deg = 2.0  # per-update roll/pitch noise
         self.game_rv_every = 10  # samples between attitude updates; game_rv errors are time-correlated
+        self.game_rv_gap_deg = None  # use the attitude update only when the tilt gap exceeds this, deg
         self._ang_meas = None
+        self._shock_rot = None  # rotation at the sample before the current jolt, or None
+        self._leveled = False
+        self._prev_zupt = False
         # No-reverse constraint: body-x speed may not change sign without a stop.
         self.no_reverse = False
         self.no_reverse_outside = False  # clamp velocity after the update; P is not changed
@@ -172,13 +187,16 @@ class NUMPYIEKF:
         w = int(round(self.zupt_window_s / dt))
         w = min(max(w, 1), n)
 
-        def roll_mean(x):
+        def roll_mean(x, w=w):
             c = np.cumsum(np.concatenate([[0.0], np.asarray(x, dtype=float)]))
             out = (c[w:] - c[:-w]) / w
             return np.pad(out, (w - 1, 0), mode="edge")
 
         gyro = np.linalg.norm(u[:, :3], axis=1)
         acc = u[:, 3:6]
+        if self.zupt_acc_smooth_s:
+            ws = min(max(int(round(self.zupt_acc_smooth_s / dt)), 1), n)
+            acc = np.stack([roll_mean(acc[:, k], ws) for k in range(3)], axis=1)
         gmean = roll_mean(gyro)
         astd = np.zeros(n)
         for k in range(3):
@@ -191,6 +209,23 @@ class NUMPYIEKF:
             gdev < self.zupt_gravity_tol)
         return still
 
+    def detect_shock(self, t, u):
+        """Samples inside an IMU burst: gyro norm or |specific force| minus gravity over threshold, padded.
+
+        Uses only u. GPS is not an input.
+        """
+        g = np.linalg.norm(self.g) if self.g is not None else 9.80655
+        hit = (np.linalg.norm(u[:, :3], axis=1) > self.shock_gyro_thresh) | (
+            np.abs(np.linalg.norm(u[:, 3:6], axis=1) - g) > self.shock_acc_thresh)
+        dt = np.median(np.diff(t))
+        if not np.isfinite(dt) or dt <= 0:
+            dt = 0.01
+        pad = int(round(self.shock_pad_s / dt))
+        mask = np.zeros(u.shape[0], dtype=bool)
+        for i in np.flatnonzero(hit):
+            mask[max(i - pad, 0): i + pad + 1] = True
+        return mask
+
     def run(self, t, u, measurements_covs, v_mes, p_mes, N, ang0, ang_gt=None):
         dt = t[1:] - t[:-1]  # (s)
         if N is None:
@@ -199,6 +234,10 @@ class NUMPYIEKF:
         if self.zupt:
             self.zupt_mask = self.detect_zupt(t, u)
             print("ZUPT on {:.1f}% of samples".format(100.0 * np.mean(self.zupt_mask)))
+        self.shock_mask = None
+        if self.shock_gyro_thresh is not None:
+            self.shock_mask = self.detect_shock(t, u)
+            print("Shock on {} samples".format(int(self.shock_mask.sum())))
         # Precompute game_rv rotations when using direct attitude replacement.
         Rot_gt_all = None
         if self.game_rv_input:
@@ -216,26 +255,72 @@ class NUMPYIEKF:
         self.nr_clear = np.zeros(N, dtype=np.int8)
         self.nr_dir = np.zeros(N, dtype=np.int8)
 
+        self.reset_step_state()
+        if self.zupt_mask is not None:
+            self._prev_zupt = bool(self.zupt_mask[0])
+
         for i in range(1, N):
-            Rot[i], v[i], p[i], b_omega[i], b_acc[i], Rot_c_i[i], t_c_i[i], P = \
-                self.propagate(Rot[i-1], v[i-1], p[i-1], b_omega[i-1], b_acc[i-1], Rot_c_i[i-1],
-                               t_c_i[i-1], P, u[i], dt[i-1])
-
-            # Replace propagated attitude with game_rv directly.
-            if Rot_gt_all is not None:
-                Rot[i] = Rot_gt_all[i]
-
+            Rot_gt = None if Rot_gt_all is None else Rot_gt_all[i]
             zupt_i = self.zupt_mask is not None and bool(self.zupt_mask[i])
+            shock_i = self.shock_mask is not None and bool(self.shock_mask[i])
             Rot[i], v[i], p[i], b_omega[i], b_acc[i], Rot_c_i[i], t_c_i[i], P = \
-                self.update(Rot[i], v[i], p[i], b_omega[i], b_acc[i], Rot_c_i[i], t_c_i[i], P, u[i],
-                            i, measurements_covs[i], zupt_i)
-            # correct numerical error every second
-            if i % self.n_normalize_rot == 0:
-                Rot[i] = self.normalize_rot(Rot[i])
-            # correct numerical error every 10 seconds
-            if i % self.n_normalize_rot_c_i == 0:
-                Rot_c_i[i] = self.normalize_rot(Rot_c_i[i])
+                self.step_imu(Rot[i-1], v[i-1], p[i-1], b_omega[i-1], b_acc[i-1], Rot_c_i[i-1],
+                              t_c_i[i-1], P, u[i], dt[i-1], i, measurements_covs[i], zupt_i, shock_i, Rot_gt)
         return Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i
+
+    def reset_step_state(self):
+        self._shock_rot = None
+        self._leveled = False
+        self._prev_zupt = False
+
+    def step_imu(self, Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, u, dt, i, measurement_cov,
+                 zupt, shock, Rot_gt=None):
+        """One sample: propagate, jolt skip, level update, measurement update, hard stop, normalisation.
+
+        ``zupt`` and ``shock`` are the flags for this sample. Jolt rotation, whether the mount has
+        been levelled, and the previous stop flag stay on the object.
+        """
+        Rot_before = Rot
+        Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P = \
+            self.propagate(Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, u, dt)
+
+        # Replace propagated attitude with game_rv directly.
+        if Rot_gt is not None:
+            Rot = Rot_gt
+
+        if shock:
+            # propagate only; the constraints do not hold during a burst
+            if self._shock_rot is None:
+                self._shock_rot = Rot_before.copy()
+            self._prev_zupt = bool(zupt)
+            return Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P
+        if self._shock_rot is not None:
+            # the phone may have moved in its mount: let Rot_c_i be re-learned
+            dR = Rot.T.dot(self._shock_rot)
+            net = np.arccos(np.clip((np.trace(dR) - 1) / 2, -1, 1))
+            P[15:18, 15:18] += (self.shock_inflate * net) ** 2 * self.Id3
+            self._shock_rot = None
+        if self.level_std_deg is not None and zupt and (not self._leveled or not self._prev_zupt):
+            if not self._leveled:
+                P[15:18, 15:18] += np.deg2rad(self.level_p0_deg) ** 2 * self.Id3
+                self._leveled = True
+            Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P = \
+                self.level_update(Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P)
+        Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P = \
+            self.update(Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, u, i, measurement_cov, zupt)
+        if zupt and self.zupt_hard:
+            v = np.zeros(3)
+            P[3:6, :] = 0.0
+            P[:, 3:6] = 0.0
+            P[3:6, 3:6] = self.zupt_cov * self.Id3
+        # correct numerical error every second
+        if i % self.n_normalize_rot == 0:
+            Rot = self.normalize_rot(Rot)
+        # correct numerical error every 10 seconds
+        if i % self.n_normalize_rot_c_i == 0:
+            Rot_c_i = self.normalize_rot(Rot_c_i)
+        self._prev_zupt = bool(zupt)
+        return Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P
 
     def init_run(self, dt, u, p_mes, v_mes, ang0, N):
         Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i = self.init_saved_state(dt, N, ang0)
@@ -326,6 +411,19 @@ class NUMPYIEKF:
             P[3:6, 3:6] += (sigma_a * dt) ** 2 * self.Id3
         return P
 
+    def level_update(self, Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P):
+        """Roll and pitch of the car frame Rot.Rot_c_i are zero (the car stands on a near-level road).
+        Errors: Rot_true = exp(xi_R) Rot and Rot_c_i_true = exp(xi_c) Rot_c_i, so the car-frame tilt
+        error is xi_R + Rot xi_c. Yaw is not observed."""
+        Rot_body = Rot.dot(Rot_c_i)
+        dR = self.from_rpy(0.0, 0.0, self.to_rpy(Rot_body)[2]).dot(Rot_body.T)
+        r = 0.5 * np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0]])
+        H = np.zeros((2, self.P_dim))
+        H[:, :2] = self.Id2
+        H[:, 15:18] = Rot[:2]
+        R = (np.deg2rad(self.level_std_deg) ** 2) * self.Id2
+        return self.state_and_cov_update(Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, H, r, R)
+
     def update(self, Rot, v, p, b_omega, b_acc, Rot_c_i, t_c_i, P, u, i, measurement_cov, zupt=False):
         # orientation of body frame
         Rot_body = Rot.dot(Rot_c_i)
@@ -405,6 +503,8 @@ class NUMPYIEKF:
         yaw = self.to_rpy(Rot)[2]
         dR = self.from_rpy(roll, pitch, yaw).dot(Rot.T)
         xi = 0.5 * np.array([dR[2, 1] - dR[1, 2], dR[0, 2] - dR[2, 0], dR[1, 0] - dR[0, 1]])
+        if self.game_rv_gap_deg is not None and np.rad2deg(np.linalg.norm(xi[:2])) < self.game_rv_gap_deg:
+            return H, r, R
         H_att = np.zeros((2, self.P_dim))
         H_att[:, :2] = self.Id2
         H = np.vstack([H, H_att])

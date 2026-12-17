@@ -13,7 +13,7 @@ matplotlib.use('Agg')  # headless plot export
 
 from main_kitti import launch, KITTIParameters
 from iphone_dataset import PhoneDataset
-from utils_plot import plot_before_divergence, plot_stationary_periods
+from utils_plot import plot_before_divergence, plot_car_to_imu, plot_stationary_periods
 
 
 class PhoneArgs():
@@ -65,6 +65,21 @@ def parse_cli():
     parser.add_argument(
         '--zaru-std', type=float, default=None,
         help='Zero angular-rate update noise during stops, rad/s (default: off).')
+    parser.add_argument(
+        '--zupt-hard', action='store_true', default=False,
+        help='Hard clamp: force v=0 and reset velocity covariance during ZUPT.')
+    parser.add_argument(
+        '--tilt-gap', type=float, default=None, dest='tilt_gap_deg',
+        help='Use the phone roll/pitch as a measurement only when it differs from the filter by more '
+             'than this many degrees (default: off).')
+    parser.add_argument(
+        '--level-stops', type=float, default=None, dest='level_std_deg',
+        help='At the start of every stop, measure the car frame as level with this noise in degrees. '
+             'Learns the mount roll and pitch (default: off).')
+    parser.add_argument(
+        '--shock-gyro', type=float, default=None, dest='shock_gyro_thresh',
+        help='Skip updates during IMU bursts above this gyro norm in rad/s, then re-learn the '
+             'car-to-IMU rotation (default: off).')
     parser.set_defaults(estimate_mount=False)
     return parser.parse_args()
 
@@ -98,11 +113,32 @@ if __name__ == '__main__':
         args.fixed_cov = cli.fixed_cov
         args.skip_learned_covariance = True
         tag = 'fixed_{}_{}'.format(cli.fixed_cov[0], cli.fixed_cov[1])
+        if cli.zupt_window_s is not None:
+            tag += '_zupt{:g}'.format(cli.zupt_window_s)
+        if cli.zaru_std is not None:
+            tag += '_zaru{:g}'.format(cli.zaru_std)
+        if cli.zupt_hard:
+            tag += '_zupt_hard'
+        if cli.tilt_gap_deg is not None:
+            tag += '_tiltgap{:g}'.format(cli.tilt_gap_deg)
+        if cli.shock_gyro_thresh is not None:
+            tag += '_shock{:g}'.format(cli.shock_gyro_thresh)
+        if cli.level_std_deg is not None:
+            tag += '_level{:g}'.format(cli.level_std_deg)
         args.path_results = os.path.join(args._repo_root, 'results', 'fixed_cov', tag)
     if cli.zupt_window_s is not None:
         args.zupt_window_s = cli.zupt_window_s
     if cli.zaru_std is not None:
         args.zaru_std = cli.zaru_std
+    if cli.zupt_hard:
+        args.zupt_hard = True
+    if cli.tilt_gap_deg is not None:
+        args.game_rv_meas = True
+        args.game_rv_gap_deg = cli.tilt_gap_deg
+    if cli.shock_gyro_thresh is not None:
+        args.shock_gyro_thresh = cli.shock_gyro_thresh
+    if cli.level_std_deg is not None:
+        args.level_std_deg = cli.level_std_deg
     csv_arg = cli.csv
     if csv_arg:
         csv_path = os.path.abspath(csv_arg)
@@ -138,3 +174,4 @@ if __name__ == '__main__':
         ds = args.dataset_class(args)
         plot_before_divergence(args, ds)
         plot_stationary_periods(args, ds)
+        plot_car_to_imu(args, ds)
