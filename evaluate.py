@@ -20,7 +20,7 @@ from io_csv import read_recording
 def main():
     cli = _parse_args()
     z = np.load(cli.result)
-    _name, t, _ang, p_gt, v_gt, _u, _lla0, _att_age = read_recording(cli.csv, cli.mount_rpy)
+    _name, t, _ang, p_gt, v_gt, _u, _lla0, _att_age, _baro = read_recording(cli.csv, cli.mount_rpy)
     if len(t) != len(z['t']) or np.max(np.abs(t - z['t'])) != 0:
         raise SystemExit(f'CSV time base does not match {cli.result}. Pass the same --mount-rpy as run.py.')
     pct = _within_m(z['p_enu'], p_gt, 50.0)

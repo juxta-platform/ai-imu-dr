@@ -4,6 +4,7 @@ The start latitude and longitude are turned into a map position with the map met
 After that, a step needs the step time, the velocity in the map frame, the magnetometer
 heading, and the age of that heading.
 """
+import bisect
 import json
 import math
 
@@ -99,6 +100,10 @@ class RoadGraph:
         self.n0 = []
         self.n1 = []
         self.adj = {}
+        self.z_s = []
+        self.z = []
+        self.span = []
+        self.has_elevation = bool(raw.get('has_elevation', False))
         for edge in raw['edges']:
             pts = np.asarray(edge['pts'], dtype=np.float64)
             if pts.shape[0] < 2:
@@ -118,6 +123,15 @@ class RoadGraph:
             self.n1.append(n1)
             self.adj.setdefault(n0, []).append((idx, 1))
             self.adj.setdefault(n1, []).append((idx, -1))
+            if 'z_s' in edge and 'z' in edge and len(edge['z']) > 0:
+                self.z_s.append(np.asarray(edge['z_s'], dtype=np.float64))
+                self.z.append(np.asarray(edge['z'], dtype=np.float64))
+            else:
+                self.z_s.append(None)
+                self.z.append(None)
+            bridge = edge.get('bridge', '')
+            tunnel = edge.get('tunnel', '')
+            self.span.append(bridge not in ('', 'no', None) or tunnel not in ('', 'no', None))
         self.length = np.asarray(self.length, dtype=np.float64)
         self.n0 = np.asarray(self.n0, dtype=np.int64)
         self.n1 = np.asarray(self.n1, dtype=np.int64)
@@ -137,6 +151,20 @@ class RoadGraph:
         ty = float(pts[i + 1, 1] - pts[i, 1])
         nrm = math.hypot(tx, ty) or 1.0
         return x, y, tx / nrm, ty / nrm
+
+    def height(self, edge, s):
+        """Interpolated road height at distance s along the edge. NaN if no elevation data."""
+        zs = self.z_s[edge]
+        z = self.z[edge]
+        if zs is None or z is None or len(z) == 0:
+            return math.nan
+        s = min(max(float(s), 0.0), float(zs[-1]))
+        i = int(np.searchsorted(zs, s, side='right') - 1)
+        i = min(max(i, 0), len(z) - 2)
+        span = float(zs[i + 1] - zs[i])
+        t = 0.0 if span < 1e-9 else (s - float(zs[i])) / span
+        z_val = float(z[i]) + t * (float(z[i + 1]) - float(z[i]))
+        return z_val if math.isfinite(z_val) else math.nan
 
     def nearest(self, x, y, radius):
         """Edges whose polyline comes within ``radius`` of (x, y): (edge, s, distance)."""
@@ -168,6 +196,10 @@ class RoadGraph:
 
 class RoadParticle:
     __slots__ = (
+        'baro_b',
+        'baro_scale',
+        'baro_vb',
+        'baro_z0',
         'blocked_ema',
         'direction',
         'edge',
@@ -193,6 +225,10 @@ class RoadParticle:
         self.x = 0.0
         self.y = 0.0
         self.mag_offset = math.nan
+        self.baro_b = 0.0
+        self.baro_vb = 1.0
+        self.baro_z0 = math.nan
+        self.baro_scale = 1.0
 
     def copy(self):
         other = RoadParticle(
@@ -202,6 +238,10 @@ class RoadParticle:
         other.mag_offset = self.mag_offset
         other.x = self.x
         other.y = self.y
+        other.baro_b = self.baro_b
+        other.baro_vb = self.baro_vb
+        other.baro_z0 = self.baro_z0
+        other.baro_scale = self.baro_scale
         return other
 
     def place(self, graph):
@@ -422,9 +462,146 @@ def maybe_resample_road(particles, rng, graph):
     return children
 
 
-def pf_step_road(particles, vx, vy, dt, graph, walk, rng, last_xy, mag_yaw, att_age):
+class Barometer:
+    """Online barometer: altimeter restarts removed, then a centred +-BARO_HALF_S average.
+
+    The average at time t needs readings up to t + BARO_HALF_S, so it is read BARO_HALF_S late.
+    """
+
+    def __init__(self):
+        self.shift = 0.0
+        self.prev = math.nan
+        self.t = []
+        self.alt = []  # corrected altitude of every sample so far, NaN where missing
+
+    def update(self, t, raw):
+        """Feed one raw reading (NaN where missing)."""
+        if math.isfinite(raw):
+            if math.isfinite(self.prev) and abs(raw - self.prev) > config.BARO_JUMP_M:
+                self.shift += raw - self.prev
+            self.prev = raw
+            raw = raw - self.shift
+        self.t.append(t)
+        self.alt.append(raw)
+
+    def ready(self, t, final=False):
+        """True once every reading the average at time t needs has been fed."""
+        return final or self.t[-1] >= t + config.BARO_HALF_S
+
+    def mean_at(self, t):
+        """Centred average at time t. NaN if no reading in the window is finite."""
+        j0 = bisect.bisect_left(self.t, t - config.BARO_HALF_S)
+        j1 = bisect.bisect_right(self.t, t + config.BARO_HALF_S)
+        window = np.asarray(self.alt[j0:j1], dtype=np.float64)
+        finite = window[np.isfinite(window)]
+        return float(np.mean(finite)) if len(finite) else math.nan
+
+
+class Terrain:
+    """Weight particles by barometer altitude against road height.
+
+    Each particle carries a barometer offset, tracked by a one-number Kalman filter, and a
+    barometer height scale. The update fires once per TERRAIN_STEP_M of accumulated travel.
+    """
+
+    def __init__(self):
+        self.accum_m = 0.0
+        self.initialized = False
+        self.n_updates = 0
+        self.n_gate_rejected = 0
+
+    def init_particles(self, particles, graph, alt, rng):
+        """Set each particle's barometer offset from the road height under its own start."""
+        for part in particles:
+            z = graph.height(part.edge, part.s)
+            part.baro_z0 = z
+            part.baro_b = alt - z if math.isfinite(z) and math.isfinite(alt) else 0.0
+            part.baro_vb = config.BIAS_SIGMA0_M ** 2
+            part.baro_scale = min(max(float(rng.normal(1.0, config.BARO_SCALE_SIGMA)),
+                                      config.BARO_SCALE_BOUNDS[0]), config.BARO_SCALE_BOUNDS[1])
+        self.initialized = True
+
+    def accumulate(self, ds):
+        """Add distance travelled. Returns True when TERRAIN_STEP_M has been reached."""
+        self.accum_m += ds
+        return self.accum_m >= config.TERRAIN_STEP_M
+
+    def weigh(self, particles, graph, alt):
+        """Apply the terrain weight. Call only when accumulate() returned True."""
+        if not self.initialized or not math.isfinite(alt):
+            self.accum_m = 0.0
+            return
+        ds = self.accum_m
+        self.accum_m = 0.0
+        if ds < 1e-3:
+            return
+        sig = config.ALT_SIGMA_M * math.sqrt(max(config.ALT_CORR_M / ds, 1.0))
+
+        # A bridge or tunnel height is the straight line between its ends, not the
+        # elevation model, so it is not a terrain measurement.
+        heights = []
+        residuals = []
+        for part in particles:
+            z = graph.height(part.edge, part.s)
+            heights.append(z)
+            if graph.span[part.edge] or not (math.isfinite(z) and math.isfinite(part.baro_z0)):
+                residuals.append(math.nan)
+            else:
+                residuals.append(alt - (part.baro_b + (part.baro_z0 + (z - part.baro_z0) * part.baro_scale)))
+
+        bias_walk = config.BIAS_WALK_M * math.sqrt(ds / 100.0)
+        log_w = np.array([p.log_w for p in particles], dtype=np.float64)
+        w = np.exp(log_w - log_w.max())
+        w /= w.sum()
+        r_arr = np.array(residuals, dtype=np.float64)
+        r_finite = np.isfinite(r_arr)
+        if r_finite.any():
+            wmean_r = float(np.sum(w[r_finite] * r_arr[r_finite]) / max(np.sum(w[r_finite]), 1e-12))
+        else:
+            wmean_r = 0.0
+        gate_reject = abs(wmean_r) > config.GATE_SIGMAS * sig
+
+        self.n_updates += 1
+        if gate_reject:
+            self.n_gate_rejected += 1
+
+        lw_sum = 0.0
+        lw_wsum = 0.0
+        for k, part in enumerate(particles):
+            r = residuals[k]
+            if not math.isfinite(r):
+                continue
+            part.baro_vb += bias_walk * bias_walk
+            if gate_reject:
+                # Rebase the offset without reweighting.
+                z = heights[k]
+                part.baro_b = alt - (part.baro_z0 + (z - part.baro_z0) * part.baro_scale)
+                part.baro_vb = max(part.baro_vb, config.BIAS_SIGMA0_M ** 2)
+            else:
+                s_var = part.baro_vb + sig * sig
+                gain = part.baro_vb / s_var
+                part.baro_b += gain * r
+                part.baro_vb = (1.0 - gain) * part.baro_vb
+                lw = -0.5 * r * r / s_var - 0.5 * math.log(s_var / (sig * sig))
+                part.log_w += lw
+                lw_sum += w[k] * lw
+                lw_wsum += w[k]
+
+        # Particles without a trusted road height get the weighted mean log-weight of the
+        # checked ones, so "no information" does not score better than a correct match.
+        if lw_wsum > 1e-12 and not r_finite.all():
+            lw_mean = lw_sum / lw_wsum
+            for k, part in enumerate(particles):
+                if not r_finite[k]:
+                    part.log_w += lw_mean
+
+
+def pf_step_road(particles, vx, vy, dt, graph, walk, rng, last_xy, mag_yaw, att_age,
+                 terrain=None, alt=math.nan, ds=0.0):
     for part in particles:
         step_road_particle(part, dt, vx, vy, graph, walk, rng, mag_yaw, att_age)
+    if terrain is not None and terrain.accumulate(ds):
+        terrain.weigh(particles, graph, alt)
     est = estimate_road(particles, last_xy)
     particles = maybe_resample_road(particles, rng, graph)
     return particles, est

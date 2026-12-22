@@ -24,7 +24,7 @@ _ECC2 = 6.69437999014e-3
 
 
 def read_recording(csv_path, mount_rpy_deg=None):
-    """Return name, t, attitude, gps position, gps velocity, imu, start lla, attitude age."""
+    """Return name, t, attitude, gps position, gps velocity, imu, start lla, attitude age, barometer altitude."""
     name = os.path.splitext(os.path.basename(csv_path))[0]
     d = _read_csv(csv_path)
     t_ms = d['timestamp']
@@ -38,6 +38,9 @@ def read_recording(csv_path, mount_rpy_deg=None):
     ay = -d['accelerationIncludingGravity_y']
     az = -d['accelerationIncludingGravity_z']
     u = np.stack([wx, wy, wz, ax, ay, az], axis=1)
+
+    # Raw barometer altitude, NaN where missing. Read only with --terrain.
+    baro_alt = d['barometer_altitude'].copy()
 
     lat = d['gps_lat']
     lon = d['gps_lon']
@@ -113,9 +116,11 @@ def read_recording(csv_path, mount_rpy_deg=None):
         v_gt = v_gt[i0:i_end]
         ang = ang[i0:i_end]
         att_age = att_age[i0:i_end]
+        baro_alt = baro_alt[i0:i_end]
 
-    t, ang, p_gt, v_gt, u, att_age = (_f32(t), _f32(ang), _f32(p_gt), _f32(v_gt), _f32(u), _f32(att_age))
-    return name, t, ang, p_gt, v_gt, u, lla0, att_age
+    t, ang, p_gt, v_gt, u, att_age, baro_alt = (
+        _f32(t), _f32(ang), _f32(p_gt), _f32(v_gt), _f32(u), _f32(att_age), _f32(baro_alt))
+    return name, t, ang, p_gt, v_gt, u, lla0, att_age, baro_alt
 
 
 def _f32(a):

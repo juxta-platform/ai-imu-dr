@@ -8,6 +8,7 @@ This tree is the real-time path only. `evaluate.py` scores a result against GPS 
 
 ```
 python run.py recording.csv --map occupancy.npy --centreline roads.json --seed 0 --out results/run
+python run.py recording.csv --map occupancy.npy --centreline roads_z.json --terrain --seed 0 --out results/run
 ```
 
 `--mount-rpy ROLL PITCH YAW` is the phone-to-car rotation in degrees. Leave it out when the CSV is already in the car frame.
@@ -47,6 +48,8 @@ All of them are in `config.py`
 Kalman filter. Measurement noise is fixed at 0.1 (lateral) and 1.0 (up), so there is no learned covariance. Process noise and the initial covariance are the hand-set KITTI values. A stop is a 2 s window whose gyro mean is under 0.02 rad/s, whose accelerometer variation is under 0.03 m/s^2 after a 0.2 s average (so engine idle still counts as stopped), and whose specific force is within 0.5 m/s^2 of gravity. During a stop the velocity is measured as zero, the gyro bias is measured (`0.03` rad/s), and the velocity is then set to zero. At the first sample of each stop the car frame is measured as level, with 5 deg of noise, which is what learns the mount roll and pitch. Phone roll and pitch are a measurement only when they differ from the filter by more than 5 deg, and only every 10th sample. A jolt (gyro norm above 1.5 rad/s, or specific force more than 8 m/s^2 from gravity) skips the update until 0.1 s after the last such sample. The 0.1 s before the jolt is not skipped: that would need a future sample. The window length uses the median sample period of the recording.
 
 Particle filter. 1000 particles on the road graph, one step every 0.1 s, driven by the mean Kalman velocity over that step rotated into the map frame. Each particle has a speed scale and a heading bias, and the bias is limited to ±30 deg. Below 0.5 m/s the particle is held still. The random walks are scaled by the square root of the real step time. The magnetometer heading reweights particles (weights 1 and 1) when the car is faster than 3 m/s and the heading is younger than 0.5 s.
+
+Terrain (`--terrain`). The centreline JSON carries a road height per edge, and the barometer altitude is averaged over ±1 s after altimeter restarts (steps above 5 m) are removed. That average needs the next second of readings, so each particle-filter step runs 1 s late; the Kalman filter is not delayed. Every 10 m of travel each particle predicts the barometer from its own road height, a per-particle offset tracked by a one-number Kalman filter, and a per-particle height scale drawn at the start (std 0.03). The misfit, with sigma 3 m widened for steps shorter than 50 m, reweights the particle. A particle on a bridge or tunnel edge, or on an edge without height, is not checked and receives the mean weight of the checked ones. When the weighted-mean misfit is beyond 4 sigma the offsets are rebased and no particle is reweighted.
 
 ## Test vectors
 

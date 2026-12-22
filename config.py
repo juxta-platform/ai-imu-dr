@@ -103,6 +103,18 @@ MAG_CAP_DEG = 30.0
 MAG_MIN_SPEED_MPS = 3.0
 MAG_MAX_AGE_S = 0.5
 
+# Terrain weight (--terrain): barometer altitude against the road height of the centreline.
+TERRAIN_STEP_M = 10.0  # one terrain update per this much travel
+ALT_SIGMA_M = 3.0  # barometer-vs-road-height misfit
+ALT_CORR_M = 50.0  # misfit correlation length; shorter steps get a larger sigma
+BIAS_SIGMA0_M = 1.0  # initial std of the per-particle barometer offset
+BIAS_WALK_M = 1.0  # offset random walk per sqrt(100 m)
+BARO_SCALE_SIGMA = 0.03  # spread of the per-particle barometer height-change scale
+BARO_SCALE_BOUNDS = (0.85, 1.15)
+GATE_SIGMAS = 4.0  # a weighted-mean misfit beyond this rebases the offsets without reweighting
+BARO_JUMP_M = 5.0  # a barometer step larger than this is an altimeter restart
+BARO_HALF_S = 1.0  # barometer averaged over +-BARO_HALF_S, so the terrain step runs this much late
+
 # CSV trim: drop the start and end of a recording while the phone is being handled.
 MAX_MOUNT_TILT_DEG = 15.0
 MAX_HANDLING_GYRO = 0.5  # rad/s
