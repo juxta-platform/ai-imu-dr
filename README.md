@@ -7,9 +7,12 @@ This tree is the real-time path only. `evaluate.py` scores a result against GPS 
 ## Command
 
 ```
+python make_map.py recording.csv --out-dir maps/run --stem occupancy
 python run.py recording.csv --map occupancy.npy --centreline roads.json --seed 0 --out results/run
 python run.py recording.csv --map occupancy.npy --centreline roads_z.json --terrain --seed 0 --out results/run
 ```
+
+`make_map.py` writes the occupancy grid, its metadata, `occupancy_roads.json`, and `occupancy_roads_z.json` with a height sample every 5 m on each edge. Pass an existing `occupancy.npy` to add heights to a map that already has the road graph. Cached DEM tiles go in `dem/` beside the occupancy file; pass `--dem-dir` to reuse another cache. US maps use USGS 3DEP. Maps whose southern bound is north of 48° use NRCan HRDEM.
 
 `--mount-rpy ROLL PITCH YAW` is the phone-to-car rotation in degrees. Leave it out when the CSV is already in the car frame.
 
@@ -64,6 +67,7 @@ A separate zip, not in this repo, holds the phone CSVs, the per-sample Kalman ou
 | `particle_filter.py` | Road graph and one particle-filter step |
 | `run.py` | The loop and the command line |
 | `io_csv.py` | CSV reader. Not part of the deployed filter |
+| `make_map.py` | Occupancy grid, metadata, OSM road graph, and road heights |
 | `evaluate.py` | GPS score and plot. Not part of the deployed filter |
 
-`kalman.py` and `particle_filter.py` depend on NumPy and SciPy (`scipy.linalg`). `evaluate.py` also uses Matplotlib.
+`kalman.py` and `particle_filter.py` depend on NumPy and SciPy (`scipy.linalg`). `evaluate.py` and `make_map.py` also use Matplotlib. `make_map.py` uses `tifffile` for NRCan tiles.
